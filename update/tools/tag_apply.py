@@ -47,7 +47,7 @@ def main():
         print("ERROR: map is marked _POISONED — refusing regardless of flags. Aborting."); sys.exit(3)
     if not mapping.get("approved") and not a.force:
         print("ERROR: map is not approved (set \"approved\": true after review). Aborting."); sys.exit(2)
-    # SANITY GUARD (2026-07-03, Handoff 2): the Jun-10 project:atlantis pollution came
+    # SANITY GUARD (2026-07-03, Handoff 2): the Jun-10 project-facet pollution came
     # from a mega-cluster (70 from_tags, 782 memories) that a human approval missed.
     # Refuse implausible project clusters even in an "approved" map; the owner must set
     # "force_approved": true ON THAT CLUSTER after genuinely reviewing it.

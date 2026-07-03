@@ -89,9 +89,9 @@ def main():
              if c >= pmin and not is_date_tag(t) and t.lower() not in GENERIC}
     # co-occurrence among candidates -> LEAD-AFFINITY (star) clustering.
     # HISTORY (2026-07-03, Handoff 2): the previous connected-components/union-find
-    # scheme chained tags transitively (satoshi<->brain<->atlantis) into one mega-
-    # cluster on real cross-project data; canonical name became the biggest member
-    # ("atlantis") and 782 memories were mis-stamped project:atlantis on Jun 10.
+    # scheme chained tags transitively (tagA<->tagB<->tagC) into one mega-cluster
+    # on real cross-project data; the canonical name became the biggest member
+    # and hundreds of memories were mis-stamped with the wrong project facet.
     # A tag now joins a cluster ONLY on direct majority affinity with the cluster's
     # LEAD — members never recruit further members, so blobs cannot form.
     cc_min = max(2, round(N * 0.003))
