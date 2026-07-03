@@ -47,21 +47,21 @@ if _os.environ.get("STANLEY_TAG_GOVERNANCE", "on").strip().lower() != "off":
     try:
         import re as _re
 
-        _PROJECT_FROM_TAG = {
-            "atlantis": "atlantis", "atlantis-mortgage": "atlantis", "nmls": "atlantis",
-            "self-employed": "atlantis", "mortgage": "atlantis",
-            "satoshi": "satoshi", "hyperliquid": "satoshi", "hummingbot": "satoshi",
-            "freqtrade": "satoshi",
-            "wendy": "wendys-place", "wendys-place": "wendys-place",
-            "zoe": "zoe", "zoes-place": "zoe", "zbs": "zoe", "zoeblakestudios": "zoe",
-            "stanleyai": "stanleyai", "stanley": "stanleyai", "brain": "stanleyai",
-            "brain-mcp": "stanleyai", "jordan": "stanleyai", "everest": "stanleyai",
-            "stanley-install": "stanleyai", "jordan-install": "stanleyai",
-            "workshop-brain": "stanleyai", "code-handoff": "stanleyai",
-            "safety-training": "safety-training", "viralgaming": "viralgaming",
-            "aero": "aero", "max-trombly": "max-trombly", "ap-psych": "ap-psych",
-            "atlasbid": "atlasbid",
-        }
+        # Project inference map is PER-INSTALL CONFIG, not shipped data: put a
+        # project-map.json next to this file (or point STANLEY_TAG_PROJECT_MAP
+        # at one) mapping lowercase writer-tags to project names, e.g.
+        # {"clientname": "clientname", "billing": "clientname"}. With no map,
+        # unmatched writes get the honest project:unclassified fallback.
+        import json as _json
+        _PROJECT_FROM_TAG = {}
+        try:
+            _gov_dir = _os.path.dirname(_os.path.abspath(__file__))
+            _map_path = _os.environ.get("STANLEY_TAG_PROJECT_MAP") or _os.path.join(_gov_dir, "project-map.json")
+            if _os.path.exists(_map_path):
+                _PROJECT_FROM_TAG = {str(k).strip().lower(): str(v).strip()
+                                     for k, v in _json.load(open(_map_path)).items()}
+        except Exception:
+            _PROJECT_FROM_TAG = {}
         _STATUS_FROM_TAG = {
             "done": "done", "shipped": "done", "complete": "done", "completed": "done",
             "closed": "done", "open": "open", "todo": "open", "wip": "open",

@@ -182,4 +182,69 @@ Three additions, all proven on the founding instance's sandbox ("Workshop Brain"
 
 **3. Fixed tag-map tools (`tools/tag_propose.py`, `tools/tag_apply.py`).** The June 10 clustering defect (transitive co-occurrence merged ~70 unrelated tags into one cluster and mis-stamped 782 memories on the founding instance) is fixed: lead-affinity star clustering (no transitive chaining), 8-member cluster cap, coverage flags. `tag_apply` now refuses `_POISONED` maps outright and refuses any implausible cluster (>12 source tags or >35% corpus coverage) unless that specific cluster is `force_approved` after human review.
 
-Fresh installs get all three automatically (install step 4b + launcher template). Existing installs: copy `update/reliability/` beside your launcher, add the two launcher stanzas from `templates/memory-server.sh.tmpl` (PYTHONPATH + guard call), restart once.
+Fresh installs get all three automatically (install step 4b + launcher template).
+
+### Existing installs — exact commands (run each block in order)
+
+```bash
+# ── 0. Setup: adjust these two lines for YOUR machine, then run everything below as-is
+INSTALL_DIR="$HOME/stanley-brain"                 # the dir that contains memory-server.sh
+LABEL="com.stanleyai.memory-server"               # your launchd label (ls ~/Library/LaunchAgents)
+
+# ── 1. From a fresh clone of this repo at tag v1.6.0, stage the reliability layer
+mkdir -p "$INSTALL_DIR/reliability"
+cp -R update/reliability/covenant-guard.sh "$INSTALL_DIR/reliability/covenant-guard.sh"
+cp -R update/reliability/log-redact        "$INSTALL_DIR/reliability/"
+cp -R update/reliability/tag-governance    "$INSTALL_DIR/reliability/"
+chmod +x "$INSTALL_DIR/reliability/covenant-guard.sh"
+
+# ── 2. Snapshot your DB and record the memory count (gate G2 compares against this)
+sqlite3 "file:$INSTALL_DIR/data/sqlite_vec.db?mode=ro" \
+  "VACUUM INTO '$INSTALL_DIR/data/backups/pre_v160_$(date +%Y%m%d_%H%M%S).db';"
+sqlite3 "file:$INSTALL_DIR/data/sqlite_vec.db?mode=ro" "SELECT COUNT(*) FROM memories;"
+
+# ── 3. Back up, then patch the launcher (inserts the v1.6.0 stanzas before the exec line;
+#      safe to re-run — it detects an already-patched launcher and does nothing)
+cp "$INSTALL_DIR/memory-server.sh" "$INSTALL_DIR/memory-server.sh.pre_v160"
+python3 - "$INSTALL_DIR" <<'EOF'
+import sys
+d = sys.argv[1]; p = d + "/memory-server.sh"; src = open(p).read()
+if "STANLEY_TAG_GOVERNANCE" in src:
+    print("launcher already patched — nothing to do"); raise SystemExit
+lines = src.splitlines(keepends=True)
+idx = next(i for i, l in enumerate(lines) if l.lstrip().startswith("exec memory server"))
+stanza = ('# Shim chain (v1.6.0): tag-governance sitecustomize execs the log-redact shim,\n'
+          '# then installs write-path tag governance. Kill-switch: STANLEY_TAG_GOVERNANCE=off.\n'
+          '# NOTE: this PYTHONPATH line must come AFTER any existing log-redact PYTHONPATH\n'
+          '# line so tag-governance is FIRST on the path (Python loads only one sitecustomize).\n'
+          f'export PYTHONPATH="{d}/reliability/tag-governance' + '${PYTHONPATH:+:$PYTHONPATH}"\n'
+          'export STANLEY_TAG_GOVERNANCE=on\n\n'
+          '# Covenant pre-flight (v1.6.0): refuse to boot if any zero-deletion flag drifted.\n'
+          'COVENANT_INSTANCE="$(hostname -s):brain" '
+          f'/bin/bash "{d}/reliability/covenant-guard.sh" || exit $?\n\n')
+lines.insert(idx, stanza)
+open(p, "w").write("".join(lines))
+print("launcher patched")
+EOF
+
+# ── 4. Restart THROUGH the guard (never plain 'stop' — KeepAlive would restart mid-edit)
+launchctl unload "$HOME/Library/LaunchAgents/$LABEL.plist"
+launchctl load "$HOME/Library/LaunchAgents/$LABEL.plist"
+launchctl kickstart "gui/$(id -u)/$LABEL" 2>/dev/null || launchctl start "$LABEL"
+sleep 40   # model load takes ~30s
+
+# ── 5. GATES. G1 boot-through-guard:
+curl -s http://127.0.0.1:8443/api/health   # <- use YOUR port; expect {"status":"healthy"}
+# G2 count intact (must equal the step-2 number):
+sqlite3 "file:$INSTALL_DIR/data/sqlite_vec.db?mode=ro" "SELECT COUNT(*) FROM memories;"
+# G3 probe write with NO tags must come back with project:/type:/status: facets:
+curl -s -X POST -H "Authorization: Bearer $(cat "$INSTALL_DIR/memory-server-api-key.txt")" \
+  -H "Content-Type: application/json" \
+  -d '{"content":"v1.6.0 gate G3 probe — governed write check","tags":[]}' \
+  http://127.0.0.1:8443/api/memories        # <- YOUR port; look for the three facets in "tags"
+# G4: re-run 2-3 searches you know, confirm the same memories come back with healthy scores.
+```
+
+Optional: to enable project inference, create `$INSTALL_DIR/reliability/tag-governance/project-map.json` mapping your writer tags to project names, e.g. `{"clientname": "clientname", "billing": "clientname"}`. Without it, unmatched writes get the honest `project:unclassified`.
+
+Kill-switch (any time): edit `memory-server.sh`, set `STANLEY_TAG_GOVERNANCE=off`, redo step 4. Writes are then byte-identical to pre-v1.6.0 behavior.

@@ -50,7 +50,7 @@ NOW=$(date +%s)
 LAST=$(cat "$STAMP_FILE" 2>/dev/null || echo 0)
 if [ $((NOW - LAST)) -ge 3600 ]; then
     TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$VAULT" 2>/dev/null | cut -d= -f2- | tr -d '"')
-    CHAT=$(grep '^TELEGRAM_JASON_CHAT_ID=' "$VAULT" 2>/dev/null | cut -d= -f2- | tr -d '"')
+    CHAT=$(grep '^TELEGRAM_CHAT_ID=' "$VAULT" 2>/dev/null | cut -d= -f2- | tr -d '"')
     if [ -n "$TOKEN" ] && [ -n "$CHAT" ]; then
         # token via -K config fd — never on argv/in ps output (same pattern as brain-watchdog)
         curl -sS -m 10 -o /dev/null \
