@@ -152,6 +152,10 @@ render "$TPL/com.stanleyai.memory-server.plist.tmpl" "$LA_DIR/$LAUNCHD_LABEL_BRA
 plutil -lint "$LA_DIR/$LAUNCHD_LABEL_BRAIN.plist" >/dev/null || die "brain plist failed plutil lint"
 launchctl unload "$LA_DIR/$LAUNCHD_LABEL_BRAIN.plist" 2>/dev/null || true
 launchctl load -w "$LA_DIR/$LAUNCHD_LABEL_BRAIN.plist"
+# Some Macs never fire RunAtLoad (seen in the field); kickstart is a no-op when
+# the job already started and starts it when launchd didn't. Belt and braces.
+launchctl kickstart "gui/$(id -u)/$LAUNCHD_LABEL_BRAIN" 2>/dev/null \
+  || launchctl start "$LAUNCHD_LABEL_BRAIN" 2>/dev/null || true
 c_grn "  ✓ brain launched via launchd ($LAUNCHD_LABEL_BRAIN)"
 
 # ============================================================================
