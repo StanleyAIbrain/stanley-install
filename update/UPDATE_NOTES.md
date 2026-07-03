@@ -169,3 +169,17 @@ documents routes (`upload`, `batch-upload`, `remove`, `remove-by-tags`) to
 `require_write_access` while leaving the read routes on `require_read_access`.
 Shipped as **log-only** (no code change) because the current build is key-only;
 the router-level dependency keeps the patch a clean one-liner.
+
+---
+
+## v1.6.0 — Covenant Guard + Write-Path Tag Governance (July 3, 2026)
+
+Three additions, all proven on the founding instance's sandbox ("Workshop Brain") and then on its live brain before packaging:
+
+**1. Covenant startup guard (`reliability/covenant-guard.sh`).** The zero-deletion promise depends on two upstream settings staying OFF (forgetting, compression) that the engine ships ON. If any covenant flag ever drifts — bad upgrade, edited launcher — the brain now REFUSES TO BOOT, logs loudly, and sends one deduplicated Telegram alert (if creds are present in the vault). It never fixes flags itself; a human decides. Drift-tested end to end: flipped flag → refused + alerted; reverted → clean boot.
+
+**2. Write-path tag governance (`reliability/tag-governance/sitecustomize.py`).** Every new memory lands with canonical `project:`/`type:`/`status:` facets. Additive only — writer-supplied tags are never removed or reordered; inference is conservative (unambiguous match or an explicit `project:unclassified`); the validator mints zero freeform and zero date tags (date-like tags are copied into metadata). Kill-switch: `STANLEY_TAG_GOVERNANCE=off` disables it instantly, restoring byte-identical pre-governance writes (proven by diff). The built-in project inference map is the founding instance's reference map — edit it per install. Proven with 50 writes across every writer shape: zero "untagged," 100% facet coverage, recall scores unchanged.
+
+**3. Fixed tag-map tools (`tools/tag_propose.py`, `tools/tag_apply.py`).** The June 10 clustering defect (transitive co-occurrence merged ~70 unrelated tags into one cluster and mis-stamped 782 memories on the founding instance) is fixed: lead-affinity star clustering (no transitive chaining), 8-member cluster cap, coverage flags. `tag_apply` now refuses `_POISONED` maps outright and refuses any implausible cluster (>12 source tags or >35% corpus coverage) unless that specific cluster is `force_approved` after human review.
+
+Fresh installs get all three automatically (install step 4b + launcher template). Existing installs: copy `update/reliability/` beside your launcher, add the two launcher stanzas from `templates/memory-server.sh.tmpl` (PYTHONPATH + guard call), restart once.
