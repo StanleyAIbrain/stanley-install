@@ -136,6 +136,15 @@ chmod 600 "$INSTALL_DIR/memory-server-api-key.txt"
 c_grn "  ✓ key written to $INSTALL_DIR/memory-server-api-key.txt (chmod 600)"
 
 # ============================================================================
+step "4b. Install reliability layer (covenant guard + shims)"
+mkdir -p "$INSTALL_DIR/reliability"
+cp -R "$SCRIPT_DIR/update/reliability/covenant-guard.sh" "$INSTALL_DIR/reliability/covenant-guard.sh"
+cp -R "$SCRIPT_DIR/update/reliability/log-redact" "$INSTALL_DIR/reliability/log-redact"
+cp -R "$SCRIPT_DIR/update/reliability/tag-governance" "$INSTALL_DIR/reliability/tag-governance"
+chmod +x "$INSTALL_DIR/reliability/covenant-guard.sh"
+c_grn "  ✓ reliability layer staged (guard + log-redact + tag-governance)"
+
+# ============================================================================
 step "5. Render brain launch script + launchd plist, then load"
 render "$TPL/memory-server.sh.tmpl"  "$INSTALL_DIR/memory-server.sh";  chmod +x "$INSTALL_DIR/memory-server.sh"
 render "$TPL/com.stanleyai.memory-server.plist.tmpl" "$LA_DIR/$LAUNCHD_LABEL_BRAIN.plist"

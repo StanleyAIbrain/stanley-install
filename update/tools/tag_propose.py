@@ -87,33 +87,46 @@ def main():
     # candidate project tags = frequent, non-date, non-generic, non-faceted
     cands = {t: c for t, c in tag_count.items()
              if c >= pmin and not is_date_tag(t) and t.lower() not in GENERIC}
-    # co-occurrence among candidates -> cluster (connected components, edge if co-occur >= cc_min)
+    # co-occurrence among candidates -> LEAD-AFFINITY (star) clustering.
+    # HISTORY (2026-07-03, Handoff 2): the previous connected-components/union-find
+    # scheme chained tags transitively (satoshi<->brain<->atlantis) into one mega-
+    # cluster on real cross-project data; canonical name became the biggest member
+    # ("atlantis") and 782 memories were mis-stamped project:atlantis on Jun 10.
+    # A tag now joins a cluster ONLY on direct majority affinity with the cluster's
+    # LEAD — members never recruit further members, so blobs cannot form.
     cc_min = max(2, round(N * 0.003))
+    AFFINITY_MIN = 0.5        # tag must co-occur with the lead in >=50% of ITS memories
+    MAX_MEMBERS = 8           # hard cap per cluster incl. lead
+    COVERAGE_REVIEW = 0.30    # cluster covering >30% of corpus -> review_required
     co = defaultdict(int)
     for ts in per:
         cs = sorted(set(t for t in ts if t in cands))
         for i in range(len(cs)):
             for j in range(i + 1, len(cs)):
                 co[(cs[i], cs[j])] += 1
-    parent = {t: t for t in cands}
-    def find(x):
-        while parent[x] != x: parent[x] = parent[parent[x]]; x = parent[x]
-        return x
-    for (a1, b1), w in co.items():
-        if w >= cc_min:
-            ra, rb = find(a1), find(b1)
-            if ra != rb: parent[rb] = ra
-    clusters = defaultdict(list)
-    for t in cands: clusters[find(t)].append(t)
-    # propose project name = highest-frequency member (lead); owner can rename
+    def co_get(x, y):
+        return co.get((x, y) if x < y else (y, x), 0)
+    leads, membership = [], {}
+    for t in sorted(cands, key=lambda t: -tag_count[t]):
+        best, best_w = None, 0
+        for L in leads:
+            w = co_get(t, L)
+            if (w >= cc_min and w / tag_count[t] >= AFFINITY_MIN
+                    and len(membership[L]) < MAX_MEMBERS and w > best_w):
+                best, best_w = L, w
+        if best is None:
+            leads.append(t); membership[t] = [t]
+        else:
+            membership[best].append(t)
     project_clusters = []
-    for members in clusters.values():
-        members = sorted(members, key=lambda t: -tag_count[t])
-        lead = members[0]
+    for lead in leads:
+        members = sorted(membership[lead], key=lambda t: -tag_count[t])
+        covered = int(sum(1 for ts in per if any(t in members for t in ts)))
         project_clusters.append({
             "proposed_project": lead,
             "member_tags": members,
-            "memories": int(sum(1 for ts in per if any(t in members for t in ts))),
+            "memories": covered,
+            "review_required": bool(covered > N * COVERAGE_REVIEW or len(members) >= MAX_MEMBERS),
         })
     project_clusters.sort(key=lambda c: -c["memories"])
 
@@ -134,7 +147,8 @@ def main():
                            "singleton_tags": singletons, "project_min_threshold": pmin},
         "date_tags_to_metadata": {"count_unique": len(date_tags), "examples": date_tags[:25]},
         "project_facets": [{"canonical": c["proposed_project"], "from_tags": c["member_tags"],
-                            "memories": c["memories"]} for c in project_clusters],
+                            "memories": c["memories"],
+                            "review_required": c["review_required"]} for c in project_clusters],
         "type_facets_from_memory_type": type_map,
         "status_facets": status_present,
         "priority_facets": priority_present,

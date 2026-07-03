@@ -47,5 +47,16 @@ export MCP_CONSOLIDATION_ARCHIVE_PATH={{INSTALL_DIR}}/data/consolidation_archive
 # NOTE: the three *_ENABLED=false lines above are load-bearing. Any future edit to
 # this launcher must diff-preview to confirm all three survived.
 
+# Shim chain (v1.6.0): tag-governance sitecustomize execs the log-redact shim
+# itself, then installs write-path tag governance (additive facets, never removes
+# writer tags). Kill-switch: STANLEY_TAG_GOVERNANCE=off disables it instantly.
+export PYTHONPATH="{{INSTALL_DIR}}/reliability/tag-governance${PYTHONPATH:+:$PYTHONPATH}"
+export STANLEY_TAG_GOVERNANCE=on
+
+# Covenant pre-flight (v1.6.0): refuse to boot if any zero-deletion flag drifted.
+# Never auto-fixes — prints loudly, alerts (if Telegram creds present), exits 78.
+COVENANT_INSTANCE="{{BRAIN_HOSTNAME}}:{{PORT}}" \
+  /bin/bash "{{INSTALL_DIR}}/reliability/covenant-guard.sh" || exit $?
+
 # Start the memory server (blocks; launchd KeepAlive restarts it)
 exec memory server --http 2>&1
