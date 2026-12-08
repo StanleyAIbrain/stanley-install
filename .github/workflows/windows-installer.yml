@@ -1,0 +1,203 @@
+name: windows-installer
+
+# Proves windows/install.ps1 end to end on fresh Windows machines, under Windows
+# PowerShell 5.1 (what every Windows 10/11 PC ships with). Sandbox mode = a throwaway
+# Cloudflare quick tunnel, so no account, DNS or live brain is ever touched.
+
+on:
+  push:
+    branches: [windows-installer]
+    paths: ['windows/**', 'requirements.txt', 'update/**', '.github/workflows/windows-installer.yml']
+  pull_request:
+    paths: ['windows/**', 'requirements.txt', 'update/**', '.github/workflows/windows-installer.yml']
+  workflow_dispatch:
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            python: installer   # the installer must find or install Python 3.13 itself
+          - os: windows-2022
+            python: setup       # Python 3.13 already on PATH
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      SANDBOX: '1'
+      ASSUME_YES: '1'
+      PORT: '8799'
+      INSTALL_DIR: C:\sb\stanley-ai
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - if: matrix.python == 'setup'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+
+      - name: Static checks (PowerShell 5.1 parse, ASCII-only scripts, Python compile)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSVersionTable.PSVersion
+          $bad = 0
+          Get-ChildItem windows -Recurse -Filter *.ps1 | ForEach-Object {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs)
+            if ($errs) { $errs | ForEach-Object { Write-Host "PARSE $($_.Extent.File):$($_.Extent.StartLineNumber) $($_.Message)" }; $bad++ }
+            $bytes = [IO.File]::ReadAllBytes($_.FullName)
+            if ($bytes | Where-Object { $_ -gt 127 }) { Write-Host "NON-ASCII $($_.FullName)"; $bad++ }
+          }
+          if ($bad) { exit 1 }
+          Write-Host 'all scripts parse under PowerShell 5.1 and are ASCII-only'
+
+      - name: Covenant guard refuses to boot on drift (and passes when safe)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $py = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $py) { $py = 'py' }
+          $env:MCP_FORGETTING_ENABLED='false'; $env:MCP_COMPRESSION_ENABLED='false'
+          $env:MCP_ASSOCIATIONS_ENABLED='false'; $env:MCP_CONSOLIDATION_ENABLED='true'
+          $env:COVENANT_STATE_DIR = "$env:RUNNER_TEMP\guard"
+          & $py windows\reliability\covenant_guard.py; if ($LASTEXITCODE -ne 0) { throw "guard failed on safe flags ($LASTEXITCODE)" }
+          $env:MCP_FORGETTING_ENABLED='true'
+          & $py windows\reliability\covenant_guard.py 2>$null; $code = $LASTEXITCODE
+          if ($code -ne 78) { throw "guard should exit 78 on drift, got $code" }
+          Write-Host 'covenant guard: 0 on safe flags, 78 on drift'
+          $global:LASTEXITCODE = 0
+
+      - name: Install (sandbox) exactly as a person would run it
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
+          if ($LASTEXITCODE -ne 0) { throw "installer exited $LASTEXITCODE" }
+
+      - name: Background task is registered to start at boot and has no time limit
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $t = Get-ScheduledTask -TaskName 'StanleyAI Memory Server'
+          $t.State; $t.Principal.LogonType; $t.Triggers | Format-List *; $t.Settings.ExecutionTimeLimit
+          if ($t.State -ne 'Running') { throw 'task not running' }
+          if ($t.Settings.ExecutionTimeLimit -ne 'PT0S') { throw "execution limit is $($t.Settings.ExecutionTimeLimit), expected PT0S" }
+          if ($t.Settings.DisallowStartIfOnBatteries -or $t.Settings.StopIfGoingOnBatteries) { throw 'battery settings would stop Brain on a laptop' }
+          # An admin install must really be the boot-time task, not a silent fallback to logon.
+          if ($t.Principal.LogonType -ne 'S4U') { throw "expected S4U (start at boot), got $($t.Principal.LogonType)" }
+          if (-not ($t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' })) { throw 'no at-startup trigger' }
+          if ($t.Settings.Priority -ne 4) { throw "priority is $($t.Settings.Priority), expected 4 (normal)" }
+          # Brain must only listen on this machine; the tunnel is the only way in.
+          $open = Get-NetTCPConnection -LocalPort $env:PORT -State Listen | Where-Object { $_.LocalAddress -ne '127.0.0.1' }
+          if ($open) { throw "listening beyond localhost: $($open.LocalAddress -join ', ')" }
+          if (Get-NetUDPEndpoint -LocalPort 5353 -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -in (Get-Process python,memory -ErrorAction SilentlyContinue).Id }) { throw 'Brain is advertising on the LAN (mDNS)' }
+
+      - name: Real round trip through the public tunnel (?api_key= like the claude.ai connector)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $d = $env:INSTALL_DIR
+          $base = (Get-Content "$d\public-url.txt" -Raw).Trim()
+          & "$d\memory-venv\Scripts\python.exe" windows\tests\mcp_roundtrip.py --base $base --key-file "$d\memory-server-api-key.txt" --query-key --save-token "$env:RUNNER_TEMP\token.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'public round trip failed' }
+          & "$d\memory-venv\Scripts\python.exe" windows\tests\mcp_roundtrip.py --base "http://127.0.0.1:$env:PORT" --key-file "$d\memory-server-api-key.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'local bearer round trip failed' }
+          # The embedding model must be cached inside the install folder, not in the user profile.
+          $m = Get-ChildItem "$d\hf-cache" -Recurse -Directory -Filter 'models--sentence-transformers--all-MiniLM-L6-v2' -ErrorAction SilentlyContinue
+          if (-not $m) { Get-ChildItem "$d\hf-cache" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName; throw 'model not cached under the install folder' }
+          Write-Host "model cached at $($m[0].FullName)"
+
+      - name: The API key never lands in the logs (log-redact shim live)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $d = $env:INSTALL_DIR
+          $key = (Get-Content "$d\memory-server-api-key.txt" -Raw).Trim()
+          $logs = Get-ChildItem "$d\logs" -File
+          $leak = $logs | Select-String -SimpleMatch $key
+          if ($leak) { throw "API key found in logs: $($leak.Path -join ', ')" }
+          $red = $logs | Select-String -SimpleMatch 'api_key=REDACTED'
+          if (-not $red) { Get-Content "$d\logs\memory-server.*.log" -Tail 30; throw 'no redacted access-log lines found (is the shim loaded?)' }
+          Write-Host "key absent from logs; $(@($red).Count) redacted access-log lines"
+
+      - name: Key file is private to this account
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $acl = Get-Acl "$env:INSTALL_DIR\memory-server-api-key.txt"
+          $acl.Access | Format-Table IdentityReference, FileSystemRights -AutoSize
+          if (@($acl.Access).Count -ne 1) { throw 'key file should have exactly one access entry' }
+          if (-not $acl.AreAccessRulesProtected) { throw 'key file still inherits permissions' }
+
+      - name: Crash -> automatic restart (KeepAlive equivalent)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $d = $env:INSTALL_DIR
+          $old = (Get-Content "$d\memory-server.pid" -Raw).Trim()
+          taskkill /PID $old /T /F
+          $deadline = (Get-Date).AddSeconds(240); $ok = $false
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep 3
+            $new = (Get-Content "$d\memory-server.pid" -Raw -ErrorAction SilentlyContinue)
+            if ($new -and $new.Trim() -ne $old) {
+              $code = curl.exe -s -o NUL -w '%{http_code}' "http://127.0.0.1:$env:PORT/api/health"
+              if ($code -eq '200') { $ok = $true; break }
+            }
+          }
+          Get-Content "$d\logs\supervisor.log"
+          if (-not $ok) { throw 'brain did not come back after being killed' }
+          Write-Host "killed pid $old; restarted as $((Get-Content "$d\memory-server.pid" -Raw).Trim())"
+          $global:LASTEXITCODE = 0
+
+      - name: Rerun while running refuses to clobber the live brain
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Host $out
+          if ($code -eq 0 -or $out -notmatch 'Refusing to clobber') { throw "expected a refusal, got exit $code" }
+          $global:LASTEXITCODE = 0
+
+      - name: Uninstall stops Brain and keeps every memory
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $d = $env:INSTALL_DIR
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$d\uninstall.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "uninstall reported failure ($LASTEXITCODE)" }
+          # Wait past the supervisor's 10s restart window so a surviving supervisor would show up.
+          Start-Sleep 30
+          if (Get-ScheduledTask -TaskName 'StanleyAI Memory Server' -ErrorAction SilentlyContinue) { throw 'task still registered' }
+          $sup = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*run-brain.ps1*' }
+          if ($sup) { throw "supervisor still running (pid $($sup.ProcessId -join ', '))" }
+          if (Get-NetTCPConnection -LocalPort $env:PORT -State Listen -ErrorAction SilentlyContinue) { throw 'port still listening' }
+          if (-not (Test-Path "$d\data\sqlite_vec.db")) { throw 'database was deleted' }
+          Write-Host 'stopped; database kept'
+          $global:LASTEXITCODE = 0
+
+      - name: Reinstall keeps the same key and the memories survive
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $d = $env:INSTALL_DIR
+          $before = (Get-Content "$d\memory-server-api-key.txt" -Raw).Trim()
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
+          if ($LASTEXITCODE -ne 0) { throw "reinstall exited $LASTEXITCODE" }
+          $after = (Get-Content "$d\memory-server-api-key.txt" -Raw).Trim()
+          if ($before -ne $after) { throw 'key changed on reinstall; existing connectors would break' }
+          & "$d\memory-venv\Scripts\python.exe" windows\tests\mcp_roundtrip.py --base "http://127.0.0.1:$env:PORT" --key-file "$d\memory-server-api-key.txt" --check-token "$env:RUNNER_TEMP\token.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'memory did not survive uninstall + reinstall' }
+
+      - name: Logs (on failure only; keys are never in here)
+        if: failure()
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Get-ChildItem "$env:INSTALL_DIR\logs" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "===== $($_.Name)"; Get-Content $_.FullName -Tail 60
+          }
+          Get-ScheduledTask -TaskName 'StanleyAI*' -ErrorAction SilentlyContinue | Format-List TaskName, State
+          $global:LASTEXITCODE = 0
+
+      - name: Clean up
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (Test-Path "$env:INSTALL_DIR\uninstall.ps1") { powershell -NoProfile -ExecutionPolicy Bypass -File "$env:INSTALL_DIR\uninstall.ps1" }
+          $global:LASTEXITCODE = 0

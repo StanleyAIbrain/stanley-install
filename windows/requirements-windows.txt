@@ -1,0 +1,10 @@
+# Windows-only dependencies, pinned so a Windows install is as reproducible as the Mac freeze.
+# requirements.txt is a macOS freeze, so it cannot contain these; pip would otherwise pull
+# whatever is newest. Pulled in by (verified on PyPI, Dec 8 2026):
+#   mcp 1.26.0      -> pywin32>=310 ; sys_platform == "win32"
+#   click, tqdm     -> colorama ; platform_system == "Windows"
+#   tzlocal 5.3.1   -> tzdata ; platform_system == "Windows"
+# Established releases on purpose (not the newest): supply-chain caution.
+pywin32==311
+colorama==0.4.6
+tzdata==2025.2
