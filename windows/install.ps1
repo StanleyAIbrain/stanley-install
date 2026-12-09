@@ -67,9 +67,19 @@ function Write-Utf8NoBom([string]$Path, [string]$Text) {
 }
 # chmod 600 equivalent: remove inherited access, grant only the current Windows account.
 function Protect-File([string]$Path) {
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $null = Get-NativeOutput 'icacls.exe' @($Path, '/inheritance:r', '/grant:r', ('*{0}:(F)' -f $sid))
-    if ($LASTEXITCODE -ne 0) { Die "could not restrict permissions on $Path (the Mac install aborts here too)" }
+    # Write a brand-new permission list holding only this account, instead of editing the
+    # inherited one with icacls: on Windows Server 2025, "icacls /inheritance:r" left the
+    # folder's three default entries behind as explicit copies (CI run 5).
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    try {
+        $acl = New-Object System.Security.AccessControl.FileSecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $me, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+        [IO.File]::SetAccessControl($Path, $acl)
+    } catch {
+        Die ("could not restrict permissions on {0} ({1}). The Mac install aborts here too." -f $Path, $_.Exception.Message)
+    }
     Assert-PrivateFile $Path
 }
 # Verify, don't assume: exactly one access rule, for this account, with inheritance cut.
