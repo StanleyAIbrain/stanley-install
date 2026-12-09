@@ -20,14 +20,17 @@ if (-not (Test-Path (Join-Path $InstallDir 'brain-settings.json'))) {
 # Task names come from the install's own settings, so custom names are removed too.
 $TaskBrain = 'StanleyAI Memory Server'
 $TaskTunnel = 'StanleyAI Memory Tunnel'
+$Cloudflared = Join-Path $InstallDir 'bin\cloudflared.exe'
 $sf = Join-Path $InstallDir 'brain-settings.json'
 if (Test-Path $sf) {
     try {
         $s = Get-Content -Raw -Encoding UTF8 -Path $sf | ConvertFrom-Json
         if ($s.TaskBrain) { $TaskBrain = $s.TaskBrain }
         if ($s.TaskTunnel) { $TaskTunnel = $s.TaskTunnel }
+        if ($s.Cloudflared) { $Cloudflared = $s.Cloudflared }
     } catch { }
 }
+$MemExe = Join-Path $InstallDir 'memory-venv\Scripts\memory.exe'
 $TaskBrain = Get-EnvOr 'STANLEY_TASK_BRAIN' $TaskBrain
 $TaskTunnel = Get-EnvOr 'STANLEY_TASK_TUNNEL' $TaskTunnel
 
@@ -46,14 +49,14 @@ foreach ($t in @($TaskBrain, $TaskTunnel)) {
     }
 }
 # Stop anything still running from the PID files (stopping a task can leave its children behind).
-# Only kill a PID that is still one of ours: after a reboot a stale PID can belong to anything.
+# Only kill a PID that is still our exact program: after a reboot a stale PID can belong to anything.
 foreach ($f in @('memory-server.pid', 'memory-tunnel.pid', 'quick-tunnel.pid')) {
     $pf = Join-Path $InstallDir $f
     if (Test-Path $pf) {
         $p = (Get-Content -Raw $pf).Trim()
         if ($p -match '^\d+$') {
             $pr = Get-Process -Id ([int]$p) -ErrorAction SilentlyContinue
-            if ($pr -and @('memory', 'python', 'cloudflared') -contains $pr.ProcessName) {
+            if ($pr -and $pr.Path -and (@($MemExe, $Cloudflared) -contains $pr.Path)) {
                 & taskkill.exe /PID $p /T /F 2>$null | Out-Null
             }
         }

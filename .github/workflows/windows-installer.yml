@@ -2,11 +2,13 @@ name: windows-installer
 
 # Proves windows/install.ps1 end to end on fresh Windows machines, under Windows
 # PowerShell 5.1 (what every Windows 10/11 PC ships with). Sandbox mode = a throwaway
-# Cloudflare quick tunnel, so no account, DNS or live brain is ever touched.
+# Cloudflare quick tunnel, so no account, DNS or live brain is ever touched. The
+# production named-tunnel plumbing is exercised against a dummy tunnel (it cannot
+# connect, but the config, validation, task and supervisor are the real code).
 
 on:
   push:
-    branches: [windows-installer]
+    branches: [windows-installer, main]
     paths: ['windows/**', 'requirements.txt', 'update/**', '.github/workflows/windows-installer.yml']
   pull_request:
     paths: ['windows/**', 'requirements.txt', 'update/**', '.github/workflows/windows-installer.yml']
@@ -18,17 +20,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Default install folder inside the user profile; installer must run winget for Python.
           - os: windows-2025
-            python: installer   # the installer must find or install Python 3.13 itself
+            python: installer
+            install_dir: ''
+            force_winget: '1'
+          # Install folder outside the profile (gets locked down); Python already on PATH.
           - os: windows-2022
-            python: setup       # Python 3.13 already on PATH
+            python: setup
+            install_dir: 'C:\sb\stanley-ai'
+            force_winget: '0'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       SANDBOX: '1'
       ASSUME_YES: '1'
       PORT: '8799'
-      INSTALL_DIR: C:\sb\stanley-ai
+      INSTALL_DIR: ${{ matrix.install_dir }}
+      STANLEY_TEST_FORCE_WINGET: ${{ matrix.force_winget }}
+      STANLEY_TEST_TUNNEL_TASK: '1'
     defaults:
       run:
         shell: powershell
@@ -41,7 +51,15 @@ jobs:
           python-version: '3.13'
           architecture: x64
 
-      - name: Static checks (PowerShell 5.1 parse, ASCII-only scripts, Python compile)
+      - name: Resolve the install folder the tests look in
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $d = $env:INSTALL_DIR
+          if (-not $d) { $d = Join-Path $env:USERPROFILE 'stanley-ai' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "CI_DIR=$d`n")
+          Write-Host "tests will look in $d (installer INSTALL_DIR='$env:INSTALL_DIR')"
+
+      - name: Static checks (PowerShell 5.1 parse, ASCII-only scripts)
         run: |
           $ErrorActionPreference = 'Continue'
           $PSVersionTable.PSVersion
@@ -77,7 +95,15 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
           if ($LASTEXITCODE -ne 0) { throw "installer exited $LASTEXITCODE" }
 
-      - name: Background task is registered to start at boot and has no time limit
+      - name: The installer's own winget Python install worked
+        if: matrix.force_winget == '1'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $p = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'
+          if (-not (Test-Path $p)) { throw "winget did not install Python 3.13 at $p" }
+          & $p --version
+
+      - name: Background tasks are registered right (boot, watchdog, no time limit, localhost only)
         run: |
           $ErrorActionPreference = 'Continue'
           $t = Get-ScheduledTask -TaskName 'StanleyAI Memory Server'
@@ -88,16 +114,27 @@ jobs:
           # An admin install must really be the boot-time task, not a silent fallback to logon.
           if ($t.Principal.LogonType -ne 'S4U') { throw "expected S4U (start at boot), got $($t.Principal.LogonType)" }
           if (-not ($t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' })) { throw 'no at-startup trigger' }
+          # 5-minute watchdog: brings Brain back if the supervisor dies or Fast Startup skips the boot trigger.
+          $w = $t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' }
+          if (-not $w -or $w.Repetition.Interval -ne 'PT5M') { throw 'no 5-minute watchdog trigger' }
           if ($t.Settings.Priority -ne 4) { throw "priority is $($t.Settings.Priority), expected 4 (normal)" }
           # Brain must only listen on this machine; the tunnel is the only way in.
           $open = Get-NetTCPConnection -LocalPort $env:PORT -State Listen | Where-Object { $_.LocalAddress -ne '127.0.0.1' }
           if ($open) { throw "listening beyond localhost: $($open.LocalAddress -join ', ')" }
           if (Get-NetUDPEndpoint -LocalPort 5353 -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -in (Get-Process python,memory -ErrorAction SilentlyContinue).Id }) { throw 'Brain is advertising on the LAN (mDNS)' }
+          # Production tunnel plumbing (dummy tunnel): config validated, task and supervisor running.
+          $tt = Get-ScheduledTask -TaskName 'StanleyAI Memory Tunnel'
+          if ($tt.State -ne 'Running') { throw "tunnel task not running ($($tt.State))" }
+          if (-not (Test-Path "$env:CI_DIR\config-memory.yml")) { throw 'tunnel config not written' }
+          Start-Sleep 5
+          $tl = Get-Content "$env:CI_DIR\logs\tunnel-supervisor.log" -Raw
+          if ($tl -notmatch 'cloudflared started') { throw 'tunnel supervisor never started cloudflared' }
+          Write-Host 'brain task, watchdog and tunnel task all registered and running'
 
       - name: Real round trip through the public tunnel (?api_key= like the claude.ai connector)
         run: |
           $ErrorActionPreference = 'Continue'
-          $d = $env:INSTALL_DIR
+          $d = $env:CI_DIR
           $base = (Get-Content "$d\public-url.txt" -Raw).Trim()
           & "$d\memory-venv\Scripts\python.exe" windows\tests\mcp_roundtrip.py --base $base --key-file "$d\memory-server-api-key.txt" --query-key --save-token "$env:RUNNER_TEMP\token.txt"
           if ($LASTEXITCODE -ne 0) { throw 'public round trip failed' }
@@ -111,27 +148,31 @@ jobs:
       - name: The API key never lands in the logs (log-redact shim live)
         run: |
           $ErrorActionPreference = 'Continue'
-          $d = $env:INSTALL_DIR
+          $d = $env:CI_DIR
           $key = (Get-Content "$d\memory-server-api-key.txt" -Raw).Trim()
           $logs = Get-ChildItem "$d\logs" -File
           $leak = $logs | Select-String -SimpleMatch $key
           if ($leak) { throw "API key found in logs: $($leak.Path -join ', ')" }
           $red = $logs | Select-String -SimpleMatch 'api_key=REDACTED'
           if (-not $red) { Get-Content "$d\logs\memory-server.*.log" -Tail 30; throw 'no redacted access-log lines found (is the shim loaded?)' }
-          Write-Host "key absent from logs; $(@($red).Count) redacted access-log lines"
+          # The installer's own checks used private curl config files; none may be left behind.
+          if (Get-ChildItem "$d\curl-*.cfg" -ErrorAction SilentlyContinue) { throw 'curl config files with the key were left behind' }
+          Write-Host "key absent from logs; $(@($red).Count) redacted access-log lines; no curl config left"
 
-      - name: Key file is private to this account
+      - name: Key and connector files are private to this account
         run: |
           $ErrorActionPreference = 'Continue'
-          $acl = Get-Acl "$env:INSTALL_DIR\memory-server-api-key.txt"
-          $acl.Access | Format-Table IdentityReference, FileSystemRights -AutoSize
-          if (@($acl.Access).Count -ne 1) { throw 'key file should have exactly one access entry' }
-          if (-not $acl.AreAccessRulesProtected) { throw 'key file still inherits permissions' }
+          foreach ($f in @('memory-server-api-key.txt', 'connector-url.txt')) {
+            $acl = Get-Acl "$env:CI_DIR\$f"
+            $acl.Access | Format-Table IdentityReference, FileSystemRights -AutoSize
+            if (@($acl.Access).Count -ne 1) { throw "$f should have exactly one access entry" }
+            if (-not $acl.AreAccessRulesProtected) { throw "$f still inherits permissions" }
+          }
 
       - name: Crash -> automatic restart (KeepAlive equivalent)
         run: |
           $ErrorActionPreference = 'Continue'
-          $d = $env:INSTALL_DIR
+          $d = $env:CI_DIR
           $old = (Get-Content "$d\memory-server.pid" -Raw).Trim()
           taskkill /PID $old /T /F
           $deadline = (Get-Date).AddSeconds(240); $ok = $false
@@ -148,6 +189,50 @@ jobs:
           Write-Host "killed pid $old; restarted as $((Get-Content "$d\memory-server.pid" -Raw).Trim())"
           $global:LASTEXITCODE = 0
 
+      - name: Supervisor death -> the 5-minute watchdog brings it back and it adopts the server
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $d = $env:CI_DIR
+          $sup = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*run-brain.ps1*' })
+          if ($sup.Count -ne 1) { throw "expected one supervisor, found $($sup.Count)" }
+          $oldSup = $sup[0].ProcessId
+          Stop-Process -Id $oldSup -Force
+          Start-Sleep 5
+          # Whether the server outlives its supervisor depends on how Task Scheduler cleans up;
+          # record it, and require adoption only if it did survive.
+          $survived = (curl.exe -s -o NUL -w '%{http_code}' "http://127.0.0.1:$env:PORT/api/health") -eq '200'
+          Write-Host "server still answering after supervisor death: $survived"
+          $deadline = (Get-Date).AddSeconds(480); $back = $null
+          while ((Get-Date) -lt $deadline -and -not $back) {
+            Start-Sleep 10
+            $back = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*run-brain.ps1*' -and $_.ProcessId -ne $oldSup }
+          }
+          if (-not $back) { throw 'watchdog did not restart the supervisor within 8 minutes' }
+          $deadline = (Get-Date).AddSeconds(180); $up = $false
+          while ((Get-Date) -lt $deadline -and -not $up) {
+            Start-Sleep 3
+            $up = (curl.exe -s -o NUL -w '%{http_code}' "http://127.0.0.1:$env:PORT/api/health") -eq '200'
+          }
+          if (-not $up) { throw 'brain not answering after the watchdog restart' }
+          $log = Get-Content "$d\logs\supervisor.log" -Raw
+          if ($survived -and $log -notmatch 'adopting running memory server') { Write-Host $log; throw 'new supervisor did not adopt the running server' }
+          # Prove the new supervisor really owns it: kill the server, it must come back.
+          $srv = (Get-Content "$d\memory-server.pid" -Raw).Trim()
+          taskkill /PID $srv /T /F
+          $deadline = (Get-Date).AddSeconds(240); $ok = $false
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep 3
+            $new = (Get-Content "$d\memory-server.pid" -Raw -ErrorAction SilentlyContinue)
+            if ($new -and $new.Trim() -ne $srv) {
+              if ((curl.exe -s -o NUL -w '%{http_code}' "http://127.0.0.1:$env:PORT/api/health") -eq '200') { $ok = $true; break }
+            }
+          }
+          if (-not $ok) { throw 'new supervisor did not restart the server' }
+          $n = @(Get-CimInstance Win32_Process -Filter "Name='memory.exe'").Count
+          if ($n -ne 1) { throw "expected exactly one memory server, found $n" }
+          Write-Host "supervisor $oldSup killed; watchdog started $($back.ProcessId), which adopted and then restarted the server"
+          $global:LASTEXITCODE = 0
+
       - name: Rerun while running refuses to clobber the live brain
         run: |
           $ErrorActionPreference = 'Continue'
@@ -160,13 +245,15 @@ jobs:
       - name: Uninstall stops Brain and keeps every memory
         run: |
           $ErrorActionPreference = 'Continue'
-          $d = $env:INSTALL_DIR
+          $d = $env:CI_DIR
           powershell -NoProfile -ExecutionPolicy Bypass -File "$d\uninstall.ps1"
           if ($LASTEXITCODE -ne 0) { throw "uninstall reported failure ($LASTEXITCODE)" }
           # Wait past the supervisor's 10s restart window so a surviving supervisor would show up.
           Start-Sleep 30
-          if (Get-ScheduledTask -TaskName 'StanleyAI Memory Server' -ErrorAction SilentlyContinue) { throw 'task still registered' }
-          $sup = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*run-brain.ps1*' }
+          foreach ($tn in @('StanleyAI Memory Server', 'StanleyAI Memory Tunnel')) {
+            if (Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue) { throw "task '$tn' still registered" }
+          }
+          $sup = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*run-brain.ps1*' -or $_.CommandLine -like '*run-tunnel.ps1*' }
           if ($sup) { throw "supervisor still running (pid $($sup.ProcessId -join ', '))" }
           if (Get-NetTCPConnection -LocalPort $env:PORT -State Listen -ErrorAction SilentlyContinue) { throw 'port still listening' }
           if (-not (Test-Path "$d\data\sqlite_vec.db")) { throw 'database was deleted' }
@@ -176,7 +263,7 @@ jobs:
       - name: Reinstall keeps the same key and the memories survive
         run: |
           $ErrorActionPreference = 'Continue'
-          $d = $env:INSTALL_DIR
+          $d = $env:CI_DIR
           $before = (Get-Content "$d\memory-server-api-key.txt" -Raw).Trim()
           powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
           if ($LASTEXITCODE -ne 0) { throw "reinstall exited $LASTEXITCODE" }
@@ -189,7 +276,7 @@ jobs:
         if: failure()
         run: |
           $ErrorActionPreference = 'Continue'
-          Get-ChildItem "$env:INSTALL_DIR\logs" -File -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem "$env:CI_DIR\logs" -File -ErrorAction SilentlyContinue | ForEach-Object {
             Write-Host "===== $($_.Name)"; Get-Content $_.FullName -Tail 60
           }
           Get-ScheduledTask -TaskName 'StanleyAI*' -ErrorAction SilentlyContinue | Format-List TaskName, State
@@ -199,5 +286,5 @@ jobs:
         if: always()
         run: |
           $ErrorActionPreference = 'Continue'
-          if (Test-Path "$env:INSTALL_DIR\uninstall.ps1") { powershell -NoProfile -ExecutionPolicy Bypass -File "$env:INSTALL_DIR\uninstall.ps1" }
+          if (Test-Path "$env:CI_DIR\uninstall.ps1") { powershell -NoProfile -ExecutionPolicy Bypass -File "$env:CI_DIR\uninstall.ps1" }
           $global:LASTEXITCODE = 0

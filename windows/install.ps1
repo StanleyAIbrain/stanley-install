@@ -76,18 +76,44 @@ function Protect-File([string]$Path) {
 # SYSTEM and Administrators.
 function Protect-Dir([string]$Path) {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $trusted = @($sid, 'S-1-5-18', 'S-1-5-32-544')
+    # Drop any explicit grants someone else put on a pre-created folder, then lock it down.
+    $null = Get-NativeOutput 'icacls.exe' @($Path, '/reset')
     $null = Get-NativeOutput 'icacls.exe' @($Path, '/inheritance:r', '/grant:r',
         ('*{0}:(OI)(CI)F' -f $sid), '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
     if ($LASTEXITCODE -ne 0) { Die "could not restrict permissions on $Path" }
+    $null = Get-NativeOutput 'icacls.exe' @($Path, '/setowner', ('*{0}' -f $sid))
+    # Verify: the owner can always rewrite permissions, so a foreign owner is a hard stop.
+    $acl = Get-Acl -LiteralPath $Path
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($trusted -notcontains $owner) { Die "$Path is owned by another account ($owner). Use a different INSTALL_DIR." }
+    foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($trusted -notcontains $r.IdentityReference.Value) { Die "$Path still grants access to $($r.IdentityReference.Value). Use a different INSTALL_DIR." }
+    }
 }
 # HTTP status code via the curl.exe that ships with Windows 10/11 (same checks as the Mac).
+# Anything carrying the API key goes through a private curl config file (-K), never the command
+# line: Windows process auditing, Sysmon and EDR tools record full command lines.
 function Get-HttpCode {
-    param([string]$Url, [string]$Method = 'GET', [string[]]$Headers = @(), [string]$BodyFile = '', [int]$MaxTime = 30)
+    param([string]$Url, [string]$Method = 'GET', [string[]]$Headers = @(), [string]$BodyFile = '', [int]$MaxTime = 30,
+          [string[]]$SecretHeaders = @(), [switch]$SecretUrl)
     $a = @('-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', "$MaxTime", '-X', $Method)
     foreach ($h in $Headers) { $a += @('-H', $h) }
     if ($BodyFile) { $a += @('--data-binary', "@$BodyFile") }
-    $a += $Url
-    $code = Get-NativeOutput 'curl.exe' $a
+    $cfg = $null
+    if ($SecretHeaders.Count -gt 0 -or $SecretUrl) {
+        $cfg = Join-Path $InstallDir ('curl-' + [guid]::NewGuid().ToString('N') + '.cfg')
+        Write-Utf8NoBom $cfg ''
+        Protect-File $cfg
+        $lines = @()
+        foreach ($h in $SecretHeaders) { $lines += ('header = "{0}"' -f $h) }
+        if ($SecretUrl) { $lines += ('url = "{0}"' -f $Url) }
+        Write-Utf8NoBom $cfg (($lines -join "`n") + "`n")
+        $a += @('-K', $cfg)
+    }
+    if (-not $SecretUrl) { $a += $Url }
+    try { $code = Get-NativeOutput 'curl.exe' $a }
+    finally { if ($cfg) { Remove-Item -Force -LiteralPath $cfg -ErrorAction SilentlyContinue } }
     if (-not $code) { return '000' }
     return $code
 }
@@ -105,18 +131,29 @@ function Show-LogTail([string]$Path) {
         Get-Content -Path $Path -Tail 40 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
     }
 }
-function Stop-FromPidFile([string]$PidFile) {
+function Stop-FromPidFile([string]$PidFile, [string[]]$ExpectedPaths) {
     if (Test-Path $PidFile) {
         $p = (Get-Content -Raw $PidFile).Trim()
         if ($p -match '^\d+$') {
-            # Only kill if that PID is still ours: after a reboot a stale PID can belong to anything.
+            # Only kill if that PID is still our exact program: after a reboot a stale PID can
+            # belong to anything, including some other python.
             $pr = Get-Process -Id ([int]$p) -ErrorAction SilentlyContinue
-            if ($pr -and @('memory', 'python', 'cloudflared') -contains $pr.ProcessName) {
+            if ($pr -and $pr.Path -and ($ExpectedPaths -contains $pr.Path)) {
                 $null = Get-NativeOutput 'taskkill.exe' @('/PID', $p, '/T', '/F')
             }
         }
         Remove-Item -Force $PidFile -ErrorAction SilentlyContinue
     }
+}
+# Can ordinary local users change files in this folder? (Code the boot task runs must not be.)
+function Test-WritableByUsers([string]$Dir) {
+    try { $acl = Get-Acl -LiteralPath $Dir } catch { return $false }
+    foreach ($r in $acl.Access) {
+        if ($r.AccessControlType -ne 'Allow') { continue }
+        if ($r.IdentityReference.Value -notmatch '(Authenticated Users|\\Users|^Everyone)$') { continue }
+        if ($r.FileSystemRights.ToString() -match 'Write|Modify|FullControl|AppendData|CreateFiles|268435456|-536805376|1073741824') { return $true }
+    }
+    return $false
 }
 
 # ---- locate the package (shared files live in the repo root next to install.sh) ----
@@ -180,14 +217,19 @@ function Find-Python313 {
     foreach ($x in $c) { if (Test-Python313 $x) { return $x } }
     return $null
 }
+function Install-PythonWithWinget {
+    if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) { return }
+    Info 'Python 3.13 not found; installing it for this user with winget...'
+    $wc = Invoke-Native 'winget.exe' @('install', '-e', '--id', 'Python.Python.3.13', '--scope', 'user', '--silent',
+        '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
+    if ($wc -ne 0) { Warn "winget exited with code $wc" }
+}
+# STANLEY_TEST_FORCE_WINGET=1 is a CI hook: exercise the winget path even when Python exists.
+if ((Get-EnvOr 'STANLEY_TEST_FORCE_WINGET' '0') -eq '1') { Install-PythonWithWinget }
 $Py = Find-Python313
 if (-not $Py) {
-    if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
-        Info 'Python 3.13 not found; installing it for this user with winget...'
-        $null = Invoke-Native 'winget.exe' @('install', '-e', '--id', 'Python.Python.3.13', '--scope', 'user', '--silent',
-            '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
-        $Py = Find-Python313
-    }
+    Install-PythonWithWinget
+    $Py = Find-Python313
 }
 if (-not $Py) { Die 'Python 3.13 (64-bit) required. Install it from https://www.python.org/downloads/windows/ then rerun.' }
 $sqliteOk = Get-NativeOutput $Py @('-c', "import sqlite3;c=sqlite3.connect(':memory:');c.enable_load_extension(True);print('ok')")
@@ -216,6 +258,24 @@ if ($RunAs -ne 'startup' -and $RunAs -ne 'logon') { Die "STANLEY_RUN_AS must be 
 if ($RunAs -eq 'startup' -and -not $IsAdmin) { Die 'STANLEY_RUN_AS=startup needs PowerShell opened with "Run as administrator".' }
 if ($RunAs -eq 'startup') { Ok 'Brain will start at boot, even with nobody logged in' }
 else { Warn 'Not an admin PowerShell: Brain will start when you log in. After a restart (including Windows Update) it stays off until someone logs in. Rerun as administrator to start at boot instead.' }
+
+# Everything (task, key, Cloudflare login) belongs to the account running this script. If an
+# IT admin opened PowerShell with a different account, Brain ends up under that account.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$console = $null
+try { $console = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName } catch { }
+if ($console -and $console -ne $me) {
+    Warn "You are installing as $me, but $console is signed in at this PC. Brain, its key and its Cloudflare login will belong to $me."
+    if (-not $AssumeYes) {
+        $ans = (Read-Host '  Continue anyway? (y/N)').Trim().ToLower()
+        if ($ans -ne 'y' -and $ans -ne 'yes') { Die 'Stopped. Open PowerShell as administrator from the account that uses this PC, then rerun.' }
+    }
+}
+# The boot task runs as this account, using the base Python the venv points at. If ordinary
+# users can change files in that folder, they could get code run as this account.
+if ($RunAs -eq 'startup' -and (Test-WritableByUsers (Split-Path -Parent $Py))) {
+    Warn ("Other local users can change files in {0}. Install Python 3.13 per-user from python.org (the default) and rerun, or accept the risk on a single-user PC." -f (Split-Path -Parent $Py))
+}
 
 # ============================================================================
 Step '2. Domain -> brain hostname'
@@ -313,22 +373,25 @@ Ok 'reliability layer staged (guard + log-redact + tag-governance)'
 
 # ============================================================================
 Step '5. cloudflared'
-$Cf = $null
-$cmd = Get-Command cloudflared.exe -ErrorAction SilentlyContinue
-if ($cmd) { $Cf = $cmd.Source }
-if (-not $Cf) {
-    $Cf = Join-Path $BinDir 'cloudflared.exe'
-    if (-not (Test-Path $Cf)) {
-        Info 'downloading cloudflared (official Cloudflare release on GitHub)...'
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $Cf
-    }
-}
+# Always our own verified copy inside the locked install folder: a cloudflared found on PATH may
+# be a package-manager shim (not Cloudflare-signed) or sit in a folder other users can change.
 # CI confirmed (Dec 9 2026) the official Windows build is Authenticode-signed by Cloudflare, Inc.
-# Anything else is not the real cloudflared: stop.
-$sig = Get-AuthenticodeSignature -FilePath $Cf
-if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O="?Cloudflare, Inc\.') {
-    Die ("cloudflared at {0} is not validly signed by Cloudflare (status: {1}). Delete it and rerun." -f $Cf, $sig.Status)
+function Test-CloudflareSigned([string]$Path) {
+    $s = Get-AuthenticodeSignature -FilePath $Path
+    return ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|,\s*)O="?Cloudflare, Inc\.')
+}
+$Cf = Join-Path $BinDir 'cloudflared.exe'
+if ((Test-Path $Cf) -and -not (Test-CloudflareSigned $Cf)) {
+    Warn 'existing cloudflared copy failed the signature check; replacing it'
+    Move-Item -Force -LiteralPath $Cf -Destination ($Cf + '.rejected')
+}
+if (-not (Test-Path $Cf)) {
+    Info 'downloading cloudflared (official Cloudflare release on GitHub)...'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $Cf
+}
+if (-not (Test-CloudflareSigned $Cf)) {
+    Die ("downloaded cloudflared is not validly signed by Cloudflare (status: {0}). Not running it." -f (Get-AuthenticodeSignature -FilePath $Cf).Status)
 }
 Ok 'cloudflared signature verified (Cloudflare, Inc.)'
 Ok ('cloudflared: ' + (Get-NativeOutput $Cf @('--version')))
@@ -353,12 +416,16 @@ function Register-BrainTask([string]$Name, [string]$ScriptPath) {
         -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew `
         -Priority 4
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    # Watchdog: also try every 5 minutes. IgnoreNew makes it a no-op while Brain runs; if the
+    # supervisor itself ever dies, or a Fast Startup power-on skips the boot trigger (Windows 10/11
+    # "Shut down" is really hibernation), Brain is back within 5 minutes.
+    $watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
     $script:RegisteredAs = $RunAs
     if ($RunAs -eq 'startup') {
         try {
             $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
             $trigger = New-ScheduledTaskTrigger -AtStartup
-            Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+            Register-ScheduledTask -TaskName $Name -Action $action -Trigger @($trigger, $watchdog) -Settings $settings -Principal $principal -Force | Out-Null
             return
         } catch {
             Warn ("start-at-boot registration failed ({0}); falling back to start-at-login." -f $_.Exception.Message)
@@ -367,7 +434,18 @@ function Register-BrainTask([string]$Name, [string]$ScriptPath) {
     }
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-    Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+    Register-ScheduledTask -TaskName $Name -Action $action -Trigger @($trigger, $watchdog) -Settings $settings -Principal $principal -Force | Out-Null
+}
+
+# Named-tunnel config, shared by the production path and the CI tunnel test.
+function Write-TunnelConfig([string]$TunnelId, [string]$CredsPath) {
+    # YAML single-quoted string: a literal apostrophe in the path is written as two.
+    $credsYaml = $CredsPath.Replace('\', '/').Replace("'", "''")
+    $cfg = "tunnel: $TunnelId`ncredentials-file: '$credsYaml'`ningress:`n  - hostname: $BrainHostname`n    service: http://127.0.0.1:$Port`n  - service: http_status:404`n"
+    $file = Join-Path $InstallDir 'config-memory.yml'
+    Write-Utf8NoBom $file $cfg
+    if ((Invoke-Native $Cf @('tunnel', '--config', $file, 'ingress', 'validate')) -ne 0) { Die 'cloudflared rejected the tunnel config.' }
+    Ok 'tunnel config written and validated'
 }
 
 # Start a task and confirm it is actually running. A boot-time (S4U) task can register fine and
@@ -381,6 +459,8 @@ function Start-BrainTask([string]$Name, [string]$ScriptPath) {
     $last = (Get-ScheduledTaskInfo -TaskName $Name).LastTaskResult
     if ($script:RegisteredAs -eq 'startup') {
         Warn ("start-at-boot task did not start (result {0}); falling back to start-at-login." -f $last)
+        # Stop a slow-starting S4U instance first, or two supervisors could fight over the port.
+        Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
         $script:RunAs = 'logon'
         Register-BrainTask $Name $ScriptPath
         Start-ScheduledTask -TaskName $Name
@@ -391,7 +471,8 @@ function Start-BrainTask([string]$Name, [string]$ScriptPath) {
     Die ("task '{0}' will not start (last result {1}). Open Task Scheduler to see why." -f $Name, $last)
 }
 
-Stop-FromPidFile (Join-Path $InstallDir 'memory-server.pid')
+$MemExe = Join-Path $Venv 'Scripts\memory.exe'
+Stop-FromPidFile (Join-Path $InstallDir 'memory-server.pid') @($MemExe)
 Register-BrainTask $TaskBrain (Join-Path $InstallDir 'run-brain.ps1')
 Start-BrainTask $TaskBrain (Join-Path $InstallDir 'run-brain.ps1')
 $RunAs = $script:RegisteredAs
@@ -411,14 +492,14 @@ Write-Utf8NoBom $Init '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"
 $Accept = 'Accept: application/json, text/event-stream'
 $Json = 'Content-Type: application/json'
 $nk = Get-HttpCode -Url "$Local/mcp" -Method POST -Headers @($Json, $Accept) -BodyFile $Init
-$wk = Get-HttpCode -Url "$Local/mcp" -Method POST -Headers @($Json, $Accept, "Authorization: Bearer $key") -BodyFile $Init
+$wk = Get-HttpCode -Url "$Local/mcp" -Method POST -Headers @($Json, $Accept) -SecretHeaders @("Authorization: Bearer $key") -BodyFile $Init
 Info "no-key /mcp -> $nk (expect 401)   with-key /mcp -> $wk (expect 200)"
 if ($nk -ne '401') { Die "local no-key check expected 401, got $nk" }
 if ($wk -ne '200') { Die "local with-key check expected 200, got $wk" }
 Ok 'brain is key-gated locally'
 # FIX5 - the documents door must be SHUT: 401/403 = blocked; 2xx/422 = the request reached the app.
 $dnk = Get-HttpCode -Url "$Local/api/documents/upload" -Method POST -MaxTime 15
-$dwk = Get-HttpCode -Url "$Local/api/documents/upload" -Method POST -Headers @("X-API-Key: $key") -MaxTime 15
+$dwk = Get-HttpCode -Url "$Local/api/documents/upload" -Method POST -SecretHeaders @("X-API-Key: $key") -MaxTime 15
 Info "no-key /api/documents/upload -> $dnk (expect 401/403)   with-key -> $dwk (expect 422)"
 if ($dnk -ne '401' -and $dnk -ne '403') {
     Die "SECURITY: documents endpoint is OPEN (no-key POST returned $dnk). Hardening did not take - refusing to complete the install."
@@ -428,18 +509,20 @@ Ok 'documents endpoint is SHUT to unauthenticated callers'
 # ============================================================================
 if ($Sandbox) {
     Step '8-10 (SANDBOX). Throwaway quick tunnel (no Cloudflare account, nothing registered)'
-    $QLog = Join-Path $InstallDir 'logs\quick-tunnel.err.log'
-    $QOut = Join-Path $InstallDir 'logs\quick-tunnel.out.log'
     $PublicUrl = ''
+    $QPid = Join-Path $InstallDir 'quick-tunnel.pid'
     # Cloudflare rate-limits quick tunnels from one IP; back off between attempts instead of
     # retrying instantly (CI run 2: three attempts inside 4 seconds all failed).
     $backoff = @(0, 10, 30, 60)
     for ($attempt = 1; $attempt -le $backoff.Count -and -not $PublicUrl; $attempt++) {
         if ($backoff[$attempt - 1] -gt 0) { Start-Sleep -Seconds $backoff[$attempt - 1] }
-        Stop-FromPidFile (Join-Path $InstallDir 'quick-tunnel.pid')
+        Stop-FromPidFile $QPid @($Cf)
+        # A fresh log per attempt: reopening the last one right after a kill can hit a file lock.
+        $QLog = Join-Path $InstallDir ("logs\quick-tunnel-{0}.err.log" -f $attempt)
+        $QOut = Join-Path $InstallDir ("logs\quick-tunnel-{0}.out.log" -f $attempt)
         $q = Start-Process -FilePath $Cf -ArgumentList ("tunnel --no-autoupdate --url http://127.0.0.1:{0}" -f $Port) -NoNewWindow -PassThru `
             -RedirectStandardOutput $QOut -RedirectStandardError $QLog
-        Set-Content -Path (Join-Path $InstallDir 'quick-tunnel.pid') -Value $q.Id -Encoding ASCII
+        Set-Content -Path $QPid -Value $q.Id -Encoding ASCII
         for ($i = 0; $i -lt 40 -and -not $PublicUrl; $i++) {
             Start-Sleep -Seconds 1
             if (Test-Path $QLog) {
@@ -460,9 +543,24 @@ if ($Sandbox) {
     }
     if (-not $PublicUrl) {
         Show-LogTail $QLog
+        Stop-FromPidFile $QPid @($Cf)
         Die ('quick tunnel URL not obtained after {0} attempts (Cloudflare rate-limits quick tunnels; the production path is unaffected).' -f $backoff.Count)
     }
     Ok "quick tunnel: $PublicUrl"
+    # CI hook: run the production tunnel plumbing (config render + validate, tunnel task,
+    # run-tunnel.ps1) against a dummy tunnel. It cannot connect, but every local piece is real.
+    if ((Get-EnvOr 'STANLEY_TEST_TUNNEL_TASK' '0') -eq '1') {
+        Step '10 (TEST). Named-tunnel plumbing against a dummy tunnel'
+        $fakeId = [guid]::NewGuid().ToString()
+        $fakeCreds = Join-Path $InstallDir "test-tunnel-$fakeId.json"
+        Write-Utf8NoBom $fakeCreds ('{"AccountTag":"00000000000000000000000000000000","TunnelSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","TunnelID":"' + $fakeId + '"}')
+        Write-TunnelConfig $fakeId $fakeCreds
+        Stop-ScheduledTask -TaskName $TaskTunnel -ErrorAction SilentlyContinue
+        Stop-FromPidFile (Join-Path $InstallDir 'memory-tunnel.pid') @($Cf)
+        Register-BrainTask $TaskTunnel (Join-Path $InstallDir 'run-tunnel.ps1')
+        Start-BrainTask $TaskTunnel (Join-Path $InstallDir 'run-tunnel.ps1')
+        Ok "tunnel task '$TaskTunnel' registered and running (dummy tunnel; it will not connect)"
+    }
 } else {
     Step '8. cloudflared tunnel login (one browser click)'
     $Cert = Join-Path $env:USERPROFILE '.cloudflared\cert.pem'
@@ -484,16 +582,13 @@ if ($Sandbox) {
     }
     Ok "tunnel $TunnelName = $TunnelUuid"
     Step '10. Tunnel config + DNS + background task'
-    # YAML single-quoted string: a literal apostrophe in the path is written as two.
-    $credsYaml = $Creds.Replace('\', '/').Replace("'", "''")
-    $cfg = "tunnel: $TunnelUuid`ncredentials-file: '$credsYaml'`ningress:`n  - hostname: $BrainHostname`n    service: http://127.0.0.1:$Port`n  - service: http_status:404`n"
-    $CfgFile = Join-Path $InstallDir 'config-memory.yml'
-    Write-Utf8NoBom $CfgFile $cfg
-    if ((Invoke-Native $Cf @('tunnel', '--config', $CfgFile, 'ingress', 'validate')) -ne 0) { Die 'cloudflared rejected the tunnel config.' }
-    $null = Invoke-Native $Cf @('tunnel', 'route', 'dns', $TunnelName, $BrainHostname)
+    Write-TunnelConfig $TunnelUuid $Creds
+    if ((Invoke-Native $Cf @('tunnel', 'route', 'dns', $TunnelName, $BrainHostname)) -ne 0) {
+        Warn "cloudflared could not create the DNS record for $BrainHostname. If one already points at this tunnel that is fine; otherwise fix it in the Cloudflare dashboard (DNS)."
+    }
     # Stop an old tunnel supervisor first, or it keeps running with old settings (IgnoreNew).
     Stop-ScheduledTask -TaskName $TaskTunnel -ErrorAction SilentlyContinue
-    Stop-FromPidFile (Join-Path $InstallDir 'memory-tunnel.pid')
+    Stop-FromPidFile (Join-Path $InstallDir 'memory-tunnel.pid') @($Cf)
     Register-BrainTask $TaskTunnel (Join-Path $InstallDir 'run-tunnel.ps1')
     Start-BrainTask $TaskTunnel (Join-Path $InstallDir 'run-tunnel.ps1')
     $PublicUrl = "https://$BrainHostname"
@@ -508,7 +603,7 @@ if (-not (Wait-Http200 "$PublicUrl/api/health" 180)) {
 }
 Ok 'public /api/health -> 200'
 $pnk = Get-HttpCode -Url "$PublicUrl/mcp" -Method POST -Headers @($Json, $Accept) -BodyFile $Init
-$pwk = Get-HttpCode -Url "$PublicUrl/mcp?api_key=$key" -Method POST -Headers @($Json, $Accept) -BodyFile $Init
+$pwk = Get-HttpCode -Url "$PublicUrl/mcp?api_key=$key" -Method POST -Headers @($Json, $Accept) -BodyFile $Init -SecretUrl
 Info "public no-key /mcp -> $pnk (expect 401)   public ?api_key= -> $pwk (expect 200)"
 if ($pnk -ne '401') { Die "public no-key check expected 401, got $pnk" }
 if ($pwk -ne '200') { Die "public with-key check expected 200, got $pwk" }
@@ -517,8 +612,13 @@ Write-Utf8NoBom (Join-Path $InstallDir 'public-url.txt') ($PublicUrl + "`n")
 
 # ============================================================================
 Step '12. Keep this PC awake'
-if ($SkipPower) {
-    Info 'SKIP_POWER=1: sleep settings left alone.'
+$doPower = -not $SkipPower
+if ($doPower -and -not $AssumeYes) {
+    $ans = (Read-Host '  Turn off sleep and hibernate while plugged in, so Brain stays reachable? (Y/n)').Trim().ToLower()
+    if ($ans -eq 'n' -or $ans -eq 'no') { $doPower = $false }
+}
+if (-not $doPower) {
+    Info 'sleep settings left alone. Brain is unreachable whenever this PC sleeps.'
 } else {
     $p1 = Invoke-Native 'powercfg.exe' @('/change', 'standby-timeout-ac', '0')
     $p2 = Invoke-Native 'powercfg.exe' @('/change', 'hibernate-timeout-ac', '0')
@@ -530,16 +630,23 @@ if ($SkipPower) {
 Step '13. Connector + plugin + test'
 $ConnectorUrl = "$PublicUrl/mcp?api_key=$key"
 $ConnectorFile = Join-Path $InstallDir 'connector-url.txt'
-Write-Utf8NoBom $ConnectorFile ($ConnectorUrl + "`n")
+# Lock the empty file first, then write: it holds the key.
+Write-Utf8NoBom $ConnectorFile ''
 Protect-File $ConnectorFile
+Write-Utf8NoBom $ConnectorFile ($ConnectorUrl + "`n")
+# Clipboard is opt-in: Windows clipboard history (Win+V) and cloud clipboard keep copies.
 $copied = $false
-try { Set-Clipboard -Value $ConnectorUrl; $copied = $true } catch { }
+if (-not $AssumeYes) {
+    $ans = (Read-Host '  Copy the connector URL (it contains your key) to the clipboard now? (y/N)').Trim().ToLower()
+    if ($ans -eq 'y' -or $ans -eq 'yes') { try { Set-Clipboard -Value $ConnectorUrl; $copied = $true } catch { } }
+}
 Write-Host ''
 Write-Host 'INSTALL COMPLETE' -ForegroundColor Green
 Write-Host ''
 Write-Host '  CONNECTOR URL (claude.ai -> Settings -> Connectors -> Add custom connector):'
-if ($copied) { Write-Host '    copied to your clipboard - paste it straight into claude.ai' -ForegroundColor Green }
-Write-Host "    also saved (private to you) at: $ConnectorFile"
+if ($copied) { Write-Host '    copied to your clipboard - paste it into claude.ai, then copy something else over it' -ForegroundColor Green }
+else { Write-Host "    open this file and copy the one line in it: notepad `"$ConnectorFile`"" }
+Write-Host "    saved (private to you) at: $ConnectorFile"
 Write-Host "    looks like: $PublicUrl/mcp?api_key=<your key>"
 Write-Host ''
 Write-Host '  CLAUDE CODE PLUGIN (optional; run these in Claude Code separately):'

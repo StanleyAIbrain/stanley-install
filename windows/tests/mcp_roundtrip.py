@@ -5,6 +5,9 @@ Does what a person does on sign-off day, over the same /mcp endpoint the claude.
 connector uses: initialize -> tools/list -> store a unique memory -> retrieve it.
 Also proves the v1.6.0 tag-governance shim is live (facets appended on write).
 
+FOR CI AND THROWAWAY BRAINS ONLY: it writes test memories, and under the zero-deletion
+covenant they are never removed. Do not point it at a client's Brain.
+
 Usage: python mcp_roundtrip.py --base https://brain.example.com --key-file path\\to\\key.txt [--query-key]
   --query-key  send the key as ?api_key= (exactly like the claude.ai connector URL)
                instead of an Authorization header.

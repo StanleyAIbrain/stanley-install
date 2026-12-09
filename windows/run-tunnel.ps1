@@ -9,10 +9,13 @@ $Dir = $PSScriptRoot
 $Settings = Get-Content -Raw -Encoding UTF8 -Path (Join-Path $Dir 'brain-settings.json') | ConvertFrom-Json
 $Logs = Join-Path $Dir 'logs'
 New-Item -ItemType Directory -Force -Path $Logs | Out-Null
+$SupLog = Join-Path $Logs 'tunnel-supervisor.log'
 
 function Write-Log([string]$Message) {
+    # Cap the supervisor log at 5 MB (keep one previous copy).
+    if ((Test-Path $SupLog) -and (Get-Item $SupLog).Length -gt 5MB) { Move-Item -Force -Path $SupLog -Destination ($SupLog + '.prev') }
     $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
-    Add-Content -Path (Join-Path $Logs 'tunnel-supervisor.log') -Value $line -Encoding ASCII
+    Add-Content -Path $SupLog -Value $line -Encoding ASCII
 }
 
 function Move-OldLog([string]$Path) {
@@ -28,6 +31,22 @@ $ErrLog = Join-Path $Logs 'memory-tunnel.err.log'
 $PidFile = Join-Path $Dir 'memory-tunnel.pid'
 
 Write-Log ('tunnel supervisor start (pid {0}, user {1})' -f $PID, [Environment]::UserName)
+
+# If a previous supervisor died but its cloudflared is still running (the 5-minute watchdog
+# restarted us), adopt it instead of starting a second copy.
+if (Test-Path $PidFile) {
+    $old = (Get-Content -Raw $PidFile).Trim()
+    if ($old -match '^\d+$') {
+        $op = Get-Process -Id ([int]$old) -ErrorAction SilentlyContinue
+        if ($op -and $op.Path -and ($op.Path -eq $Cloudflared)) {
+            Write-Log "adopting running cloudflared (pid $old)"
+            $op.WaitForExit()
+            Write-Log 'adopted cloudflared exited; restarting in 10s'
+            Start-Sleep -Seconds 10
+        }
+    }
+}
+
 while ($true) {
     Move-OldLog $OutLog
     Move-OldLog $ErrLog

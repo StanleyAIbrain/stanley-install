@@ -12,9 +12,12 @@ $Settings = Get-Content -Raw -Encoding UTF8 -Path (Join-Path $Dir 'brain-setting
 $Logs = Join-Path $Dir 'logs'
 New-Item -ItemType Directory -Force -Path $Logs | Out-Null
 
+$SupLog = Join-Path $Logs 'supervisor.log'
 function Write-Log([string]$Message) {
+    # Cap the supervisor log at 5 MB (keep one previous copy).
+    if ((Test-Path $SupLog) -and (Get-Item $SupLog).Length -gt 5MB) { Move-Item -Force -Path $SupLog -Destination ($SupLog + '.prev') }
     $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
-    Add-Content -Path (Join-Path $Logs 'supervisor.log') -Value $line -Encoding ASCII
+    Add-Content -Path $SupLog -Value $line -Encoding ASCII
 }
 
 function Move-OldLog([string]$Path) {
@@ -75,6 +78,22 @@ $PidFile = Join-Path $Dir 'memory-server.pid'
 $env:COVENANT_INSTANCE = '{0}:{1}' -f $Settings.BrainHostname, $Settings.Port
 
 Write-Log ('supervisor start (pid {0}, user {1})' -f $PID, [Environment]::UserName)
+
+# If a previous supervisor died but its memory server is still running (the 5-minute watchdog
+# restarted us), adopt it instead of starting a second server that would fight over the port.
+if (Test-Path $PidFile) {
+    $old = (Get-Content -Raw $PidFile).Trim()
+    if ($old -match '^\d+$') {
+        $op = Get-Process -Id ([int]$old) -ErrorAction SilentlyContinue
+        if ($op -and $op.Path -and ($op.Path -eq $Memory)) {
+            Write-Log "adopting running memory server (pid $old)"
+            $op.WaitForExit()
+            Write-Log 'adopted memory server exited; restarting in 10s'
+            Start-Sleep -Seconds 10
+        }
+    }
+}
+
 while ($true) {
     # -I: isolated mode, so the shim's PYTHONPATH does not load torch just to check four flags.
     # The guard's refusal text goes to the supervisor log (on the Mac it lands in the plist's error log).
