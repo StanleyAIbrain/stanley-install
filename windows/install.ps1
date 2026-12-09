@@ -70,6 +70,21 @@ function Protect-File([string]$Path) {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $null = Get-NativeOutput 'icacls.exe' @($Path, '/inheritance:r', '/grant:r', ('*{0}:(F)' -f $sid))
     if ($LASTEXITCODE -ne 0) { Die "could not restrict permissions on $Path (the Mac install aborts here too)" }
+    Assert-PrivateFile $Path
+}
+# Verify, don't assume: exactly one access rule, for this account, with inheritance cut.
+function Assert-PrivateFile([string]$Path) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $acl = Get-Acl -LiteralPath $Path
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid) {
+        $detail = ($rules | ForEach-Object {
+            $inh = ''
+            if ($_.IsInherited) { $inh = ' (inherited)' }
+            '{0}:{1}{2}' -f $_.IdentityReference.Value, $_.FileSystemRights, $inh
+        }) -join '; '
+        Die ("permissions on {0} are not private (protected={1}; {2})" -f $Path, $acl.AreAccessRulesProtected, $detail)
+    }
 }
 # A folder outside the user profile (e.g. C:\something) inherits "Authenticated Users: Modify",
 # which would let any local user edit scripts the boot-time task runs. Lock it to this account,
@@ -165,6 +180,8 @@ $InstallDir   = Get-EnvOr 'INSTALL_DIR' (Join-Path $env:USERPROFILE 'stanley-ai'
 $Port         = [int](Get-EnvOr 'PORT' '8765')
 $TunnelName   = Get-EnvOr 'TUNNEL_NAME' 'stanley-brain'
 $Sandbox      = (Get-EnvOr 'SANDBOX' '0') -eq '1'
+# CI only: SANDBOX_PUBLIC=0 skips the throwaway quick tunnel (Cloudflare rate-limits them, 429).
+$SandboxLocalOnly = $Sandbox -and ((Get-EnvOr 'SANDBOX_PUBLIC' '1') -eq '0')
 $AssumeYes    = (Get-EnvOr 'ASSUME_YES' '0') -eq '1'
 $RunAs        = (Get-EnvOr 'STANLEY_RUN_AS' 'auto').ToLower()
 $TaskBrain    = Get-EnvOr 'STANLEY_TASK_BRAIN' 'StanleyAI Memory Server'
@@ -510,6 +527,10 @@ Ok 'documents endpoint is SHUT to unauthenticated callers'
 if ($Sandbox) {
     Step '8-10 (SANDBOX). Throwaway quick tunnel (no Cloudflare account, nothing registered)'
     $PublicUrl = ''
+    if ($SandboxLocalOnly) {
+        $PublicUrl = $Local
+        Info 'SANDBOX_PUBLIC=0: no quick tunnel this run; the "public" checks run against localhost.'
+    }
     $QPid = Join-Path $InstallDir 'quick-tunnel.pid'
     # Cloudflare rate-limits quick tunnels from one IP; back off between attempts instead of
     # retrying instantly (CI run 2: three attempts inside 4 seconds all failed).
@@ -546,7 +567,7 @@ if ($Sandbox) {
         Stop-FromPidFile $QPid @($Cf)
         Die ('quick tunnel URL not obtained after {0} attempts (Cloudflare rate-limits quick tunnels; the production path is unaffected).' -f $backoff.Count)
     }
-    Ok "quick tunnel: $PublicUrl"
+    if (-not $SandboxLocalOnly) { Ok "quick tunnel: $PublicUrl" }
     # CI hook: run the production tunnel plumbing (config render + validate, tunnel task,
     # run-tunnel.ps1) against a dummy tunnel. It cannot connect, but every local piece is real.
     if ((Get-EnvOr 'STANLEY_TEST_TUNNEL_TASK' '0') -eq '1') {
@@ -661,5 +682,8 @@ Write-Host ''
 if ($RunAs -eq 'startup') { Write-Host '  Brain starts at boot, even with nobody logged in.' }
 else { Write-Host '  Brain starts when you log in. After a restart, log in once to bring it back.' }
 Write-Host "  Your API key lives at: $KeyFile"
+# Final re-check: nothing during the install loosened the key or connector file.
+Assert-PrivateFile $KeyFile
+Assert-PrivateFile $ConnectorFile
 Write-Host "  To stop and remove the background tasks (your memories are kept): $InstallDir\uninstall.ps1"
 exit 0

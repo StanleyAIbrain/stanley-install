@@ -163,8 +163,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           foreach ($f in @('memory-server-api-key.txt', 'connector-url.txt')) {
-            $acl = Get-Acl "$env:CI_DIR\$f"
-            $acl.Access | Format-Table IdentityReference, FileSystemRights -AutoSize
+            $p = "$env:CI_DIR\$f"
+            icacls $p
+            Get-Item $p | Format-List FullName, CreationTimeUtc, LastWriteTimeUtc, Attributes
+            $acl = Get-Acl $p
+            Write-Host "protected=$($acl.AreAccessRulesProtected) owner=$($acl.Owner)"
+            $acl.Access | Format-Table IdentityReference, FileSystemRights, IsInherited -AutoSize
             if (@($acl.Access).Count -ne 1) { throw "$f should have exactly one access entry" }
             if (-not $acl.AreAccessRulesProtected) { throw "$f still inherits permissions" }
           }
@@ -265,6 +269,9 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $d = $env:CI_DIR
           $before = (Get-Content "$d\memory-server-api-key.txt" -Raw).Trim()
+          # No second quick tunnel: Cloudflare rate-limits them (429). This step proves key reuse
+          # and memory survival; the public path was already proven by the first install.
+          $env:SANDBOX_PUBLIC = '0'
           powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
           if ($LASTEXITCODE -ne 0) { throw "reinstall exited $LASTEXITCODE" }
           $after = (Get-Content "$d\memory-server-api-key.txt" -Raw).Trim()
