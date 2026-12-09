@@ -324,9 +324,13 @@ if (-not $Cf) {
         Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $Cf
     }
 }
+# CI confirmed (Dec 9 2026) the official Windows build is Authenticode-signed by Cloudflare, Inc.
+# Anything else is not the real cloudflared: stop.
 $sig = Get-AuthenticodeSignature -FilePath $Cf
-if ($sig.Status -eq 'Valid') { Ok ("cloudflared signed by: {0}" -f $sig.SignerCertificate.Subject) }
-else { Warn ("cloudflared signature status: {0}" -f $sig.Status) }
+if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O="?Cloudflare, Inc\.') {
+    Die ("cloudflared at {0} is not validly signed by Cloudflare (status: {1}). Delete it and rerun." -f $Cf, $sig.Status)
+}
+Ok 'cloudflared signature verified (Cloudflare, Inc.)'
 Ok ('cloudflared: ' + (Get-NativeOutput $Cf @('--version')))
 
 # ============================================================================
@@ -427,7 +431,11 @@ if ($Sandbox) {
     $QLog = Join-Path $InstallDir 'logs\quick-tunnel.err.log'
     $QOut = Join-Path $InstallDir 'logs\quick-tunnel.out.log'
     $PublicUrl = ''
-    for ($attempt = 1; $attempt -le 3 -and -not $PublicUrl; $attempt++) {
+    # Cloudflare rate-limits quick tunnels from one IP; back off between attempts instead of
+    # retrying instantly (CI run 2: three attempts inside 4 seconds all failed).
+    $backoff = @(0, 10, 30, 60)
+    for ($attempt = 1; $attempt -le $backoff.Count -and -not $PublicUrl; $attempt++) {
+        if ($backoff[$attempt - 1] -gt 0) { Start-Sleep -Seconds $backoff[$attempt - 1] }
         Stop-FromPidFile (Join-Path $InstallDir 'quick-tunnel.pid')
         $q = Start-Process -FilePath $Cf -ArgumentList ("tunnel --no-autoupdate --url http://127.0.0.1:{0}" -f $Port) -NoNewWindow -PassThru `
             -RedirectStandardOutput $QOut -RedirectStandardError $QLog
@@ -441,9 +449,19 @@ if ($Sandbox) {
             }
             if ($q.HasExited) { break }
         }
-        if (-not $PublicUrl) { Warn "quick tunnel attempt $attempt got no URL; retrying..." }
+        if (-not $PublicUrl) {
+            $why = ''
+            if (Test-Path $QLog) {
+                $last = Select-String -Path $QLog -Pattern 'ERR|error|429|Too Many' | Select-Object -Last 1
+                if ($last) { $why = ': ' + $last.Line.Trim() }
+            }
+            Warn ("quick tunnel attempt {0} got no URL{1}" -f $attempt, $why)
+        }
     }
-    if (-not $PublicUrl) { Die 'quick tunnel URL not obtained after 3 attempts (Cloudflare quick tunnels can be rate-limited; the production path is unaffected).' }
+    if (-not $PublicUrl) {
+        Show-LogTail $QLog
+        Die ('quick tunnel URL not obtained after {0} attempts (Cloudflare rate-limits quick tunnels; the production path is unaffected).' -f $backoff.Count)
+    }
     Ok "quick tunnel: $PublicUrl"
 } else {
     Step '8. cloudflared tunnel login (one browser click)'
