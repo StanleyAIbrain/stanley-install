@@ -71,6 +71,9 @@ render(){
 # ============================================================================
 step "1. Preflight"
 [ "$(uname)" = "Darwin" ] || die "macOS only."
+# The pinned torch has no Intel-Mac build and the launchers use Homebrew's Apple Silicon paths.
+# (uname -m also says x86_64 in a Terminal running under Rosetta.)
+[ "$(uname -m)" = "arm64" ] || die "Apple Silicon Mac required (this shell reports $(uname -m)). On an M-series Mac, open Terminal without Rosetta and rerun."
 command -v brew >/dev/null || die "Homebrew required: https://brew.sh"
 # Brain needs Python 3.13 that can load SQLite extensions (sqlite-vec). Homebrew's python@3.13
 # can; the python.org installer's build and some others cannot, and Brain would then crash at
@@ -81,6 +84,9 @@ assert sys.version_info[:2] == (3, 13)
 c = sqlite3.connect(":memory:"); c.enable_load_extension(True)' >/dev/null 2>&1
 }
 BREW_PY="$(brew --prefix)/opt/python@3.13/bin/python3.13"
+if [ -n "${STANLEY_PYTHON:-}" ] && ! py_ok "$STANLEY_PYTHON"; then
+  die "STANLEY_PYTHON=$STANLEY_PYTHON is not a Python 3.13 that can load SQLite extensions."
+fi
 PY=""
 for cand in "${STANLEY_PYTHON:-}" "$BREW_PY" "$(command -v python3.13 || true)" "$(command -v python3 || true)"; do
   if py_ok "$cand"; then PY="$cand"; break; fi
