@@ -55,6 +55,15 @@ jobs:
         run: |
           BASE="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$INSTALL_DIR/quick-tunnel.log" | grep -v '^https://api\.' | head -1)"
           echo "public base: $BASE"
+          # The installer copes with this runner's DNS not knowing the brand-new hostname yet; the
+          # Python test cannot, so pin it in /etc/hosts (CI only) to Cloudflare's own answer.
+          HOST="${BASE#https://}"
+          if ! python3 -c 'import socket,sys; socket.getaddrinfo(sys.argv[1], 443)' "$HOST" 2>/dev/null; then
+            IP="$(dig +short "$HOST" A @1.1.1.1 | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -1)"
+            echo "runner DNS cannot resolve $HOST yet; pinning $IP for the test"
+            echo "$IP $HOST" | sudo tee -a /etc/hosts >/dev/null
+            sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder || true
+          fi
           PY="$INSTALL_DIR/memory-venv/bin/python"
           "$PY" tests/mcp_roundtrip.py --base "$BASE" --key-file "$INSTALL_DIR/memory-server-api-key.txt" --query-key --save-token "$RUNNER_TEMP/token.json"
           "$PY" tests/mcp_roundtrip.py --base "http://127.0.0.1:$PORT" --key-file "$INSTALL_DIR/memory-server-api-key.txt"
@@ -62,7 +71,7 @@ jobs:
       - name: The API key never lands in the logs (log-redact shim live)
         run: |
           KEY="$(tr -d '\n' < "$INSTALL_DIR/memory-server-api-key.txt")"
-          if grep -rF "$KEY" "$INSTALL_DIR/logs"; then echo "API key found in logs"; exit 1; fi
+          if grep -rlF "$KEY" "$INSTALL_DIR/logs"; then echo "API key found in the files above"; exit 1; fi
           N="$(grep -rhF 'api_key=REDACTED' "$INSTALL_DIR/logs" | wc -l | tr -d ' ')"
           [ "$N" -gt 0 ] || { tail -30 "$INSTALL_DIR/logs/memory-server.log"; echo "no redacted access-log lines"; exit 1; }
           echo "key absent from logs; $N redacted access-log lines"
@@ -114,6 +123,24 @@ jobs:
           launchctl kickstart -k "gui/$(id -u)/$LAUNCHD_LABEL_BRAIN"
           curl --retry 90 --retry-delay 2 --retry-all-errors -s -o /dev/null -w "health after restart: %{http_code}\n" "http://127.0.0.1:$PORT/api/health"
           "$INSTALL_DIR/memory-venv/bin/python" tests/mcp_roundtrip.py --base "http://127.0.0.1:$PORT" --key-file "$INSTALL_DIR/memory-server-api-key.txt" --check-token "$RUNNER_TEMP/token.json"
+
+      - name: Repair rerun keeps the key and the venv, refreshes shims in place, memories survive
+        run: |
+          BEFORE="$(cat "$INSTALL_DIR/memory-server-api-key.txt")"
+          launchctl unload "$HOME/Library/LaunchAgents/$LAUNCHD_LABEL_BRAIN.plist"
+          if [ -f "$INSTALL_DIR/quick-tunnel.pid" ]; then kill "$(cat "$INSTALL_DIR/quick-tunnel.pid")" 2>/dev/null || true; fi
+          # No second quick tunnel (Cloudflare rate-limits them); the public path was proven above.
+          SANDBOX_PUBLIC=0 ./install.sh > "$RUNNER_TEMP/rerun.log" 2>&1 || { grep -v 'api_key=' "$RUNNER_TEMP/rerun.log" | tail -40; exit 1; }
+          grep -E '▶|✓|✗|reusing' "$RUNNER_TEMP/rerun.log" | grep -v 'api_key=' || true
+          grep -q 'reusing the existing key' "$RUNNER_TEMP/rerun.log" || { echo "rerun did not reuse the key"; exit 1; }
+          [ "$BEFORE" = "$(cat "$INSTALL_DIR/memory-server-api-key.txt")" ] || { echo "key changed on rerun; connectors would break"; exit 1; }
+          if ls -d "$INSTALL_DIR"/memory-venv.unusable-* 2>/dev/null; then echo "a good venv was set aside"; exit 1; fi
+          for shim in log-redact tag-governance; do
+            [ ! -e "$INSTALL_DIR/reliability/$shim/$shim" ] || { echo "$shim copied into itself"; exit 1; }
+            cmp "update/reliability/$shim/sitecustomize.py" "$INSTALL_DIR/reliability/$shim/sitecustomize.py"
+          done
+          "$INSTALL_DIR/memory-venv/bin/python" tests/mcp_roundtrip.py --base "http://127.0.0.1:$PORT" --key-file "$INSTALL_DIR/memory-server-api-key.txt" --check-token "$RUNNER_TEMP/token.json"
+          echo "rerun: same key, same venv, shims refreshed in place, memory intact"
 
       - name: Logs (on failure only; keys are never in here)
         if: failure()
