@@ -101,9 +101,13 @@ fi
 
 # SAFETY GUARD: never clobber an already-loaded brain (protects Jason's live brain
 # from an accidental default-value run).
-if launchctl list 2>/dev/null | grep -q "[[:space:]]$LAUNCHD_LABEL_BRAIN$"; then
+# Ask launchd for this one label: piping the whole list into grep -q under pipefail can report
+# "not loaded" when grep exits early and launchctl dies of SIGPIPE (long lists, e.g. a busy Mac).
+if launchctl list "$LAUNCHD_LABEL_BRAIN" >/dev/null 2>&1; then
   die "launchd label '$LAUNCHD_LABEL_BRAIN' is already loaded. Refusing to clobber a running brain.
-     Use SANDBOX=1 with sandbox labels, or pass distinct LAUNCHD_LABEL_BRAIN / INSTALL_DIR / PORT."
+     To repair or update THIS install, stop it first, then rerun (key and memories are kept):
+       launchctl unload \"$LA_DIR/$LAUNCHD_LABEL_BRAIN.plist\"
+     For a separate test install, pass distinct LAUNCHD_LABEL_BRAIN / INSTALL_DIR / PORT."
 fi
 
 # ============================================================================
