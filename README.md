@@ -19,8 +19,11 @@ written from scratch. Version-pinned (`requirements.txt`) for parity with Jason'
 > goal_eval). This mirrors Jason's *actual running* setup — skills only.
 
 ## Requirements
-- macOS (Apple Silicon; paths assume Homebrew at `/opt/homebrew`)
-- Homebrew, Python 3.13+, Claude Code
+- macOS on Apple Silicon (M-series; not Intel, not a Rosetta Terminal). Paths assume Homebrew at `/opt/homebrew`.
+- Homebrew and Claude Code
+- Python 3.13 **that can load SQLite extensions**. Homebrew's `python@3.13` can; the python.org
+  installer's build cannot. The installer tests every candidate, prefers Homebrew's, and
+  brew-installs `python@3.13` if none qualifies.
 - A domain you control in Cloudflare (for the public hostname)
 - `cloudflared` (the installer brew-installs it if missing)
 
@@ -31,13 +34,13 @@ cd stanley-install
 ./install.sh
 ```
 The installer will:
-1. Preflight (macOS / brew / python / claude / cloudflared).
+1. Preflight (Apple Silicon macOS / brew / Python 3.13 with SQLite extensions / claude / cloudflared).
 2. Ask for your **base domain** → derives `brain.<domain>`.
 3. Create `~/stanley-ai/`, a Python venv, and `pip install` the pinned deps.
-4. Generate an API key (`openssl rand -hex 32`), saved `chmod 600`.
+4. Generate an API key (`openssl rand -hex 32`), saved `chmod 600` — or, on a rerun, keep the existing one.
 5. Render + load the brain `launchd` job.
 6. Verify locally: no-key → **401**, key → **200**.
-7. `cloudflared tunnel login` — **the one manual step** (browser click).
+7. `cloudflared tunnel login` — **the one manual step** (browser click; skipped on a rerun that is already logged in).
 8. Create the named tunnel.
 9. Render the tunnel config, route DNS, load the tunnel `launchd` job.
 10. Verify publicly: no-key → **401**, `?api_key=` → **200**.
@@ -68,9 +71,19 @@ The same `install.sh` runs for production and sandbox. Defaults are production; 
 | `LAUNCHD_LABEL_TUNNEL` | `com.stanleyai.memory-tunnel` | tunnel job label |
 | `SANDBOX` | `0` | `1` = quick tunnel, no login/DNS, no prompts (for testing) |
 | `ASSUME_YES` | `0` | `1` = non-interactive |
+| `STANLEY_PYTHON` | _auto_ | a specific Python 3.13 (with SQLite extension support) to use |
+| `STANLEY_NEW_KEY` | `0` | `1` = mint a new API key on a rerun (breaks existing connectors) |
+| `SANDBOX_PUBLIC` | `1` | sandbox only: `0` = no quick tunnel; public checks hit localhost |
 
 **Safety:** the installer refuses to run if `LAUNCHD_LABEL_BRAIN` is already loaded — it will
 not clobber a brain that's already running.
+
+**Repair / rerun:** stop the brain job (`launchctl unload ~/Library/LaunchAgents/com.stanleyai.memory-server.plist`),
+then run `./install.sh` again. It keeps the API key (connectors keep working), the venv, the
+Cloudflare login and every memory. If an install fails after Brain was started, the installer
+stops Brain itself so the rerun is not blocked.
+
+Brain does not advertise itself on the local network (mDNS is off); the tunnel is the only way in.
 
 ## Package layout
 ```

@@ -106,7 +106,7 @@ def main():
             raise SystemExit("FAIL tools/list missing %s (got %s)" % (need, names))
     print("tools/list ok:", len(names), "tools")
 
-    token = "windows-roundtrip-" + uuid.uuid4().hex[:12]
+    token = "install-roundtrip-" + uuid.uuid4().hex[:12]
     # Brain rejects a write that is >85% similar to one from the last 24h (semantic dedup, on by
     # default). A fixed sentence that differs only by the token would trip it on the second run,
     # so each run writes a different random sentence.
