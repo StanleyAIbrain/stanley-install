@@ -105,7 +105,7 @@ jobs:
             sleep 2
             NEW="$(launchctl list | awk -v l="$LAUNCHD_LABEL_BRAIN" '$3==l{print $1}')"
             if [ -n "$NEW" ] && [ "$NEW" != "-" ] && [ "$NEW" != "$OLD" ]; then
-              CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/health")"
+              CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:$PORT/api/health" || true)"
               [ "$CODE" = "200" ] && { echo "killed $OLD; launchd restarted it as $NEW"; exit 0; }
             fi
           done
