@@ -149,18 +149,24 @@ function Get-HttpCode {
     if (-not $code) { return '000' }
     return $code
 }
-# Poll until HTTP 200. $PinTo (host:443:ip) is tried only when this PC cannot resolve the host
-# (curl exit 6), e.g. a brand-new tunnel hostname its DNS cache still remembers as "no such host".
-function Wait-Http200([string]$Url, [int]$Seconds, [string]$PinTo = '') {
+# Poll until HTTP 200. When this PC cannot resolve the host (curl exit 6), e.g. a brand-new
+# tunnel hostname its DNS cache still remembers as "no such host", ask Cloudflare's resolver for
+# $PinHost again on every try and check through that address.
+function Wait-Http200([string]$Url, [int]$Seconds, [string]$PinHost = '') {
     $deadline = (Get-Date).AddSeconds($Seconds)
     $script:LastResult = 'no answer'
     while ((Get-Date) -lt $deadline) {
         $code = Get-HttpCode -Url $Url -MaxTime 10
         $rc = $LASTEXITCODE
-        if ($rc -eq 6 -and $PinTo) {
-            $code = Get-HttpCode -Url $Url -MaxTime 10 -Resolve $PinTo
-            $rc = $LASTEXITCODE
-            if ($code -eq '200') { $script:Pin = $PinTo }
+        if ($rc -eq 6 -and $PinHost) {
+            $ip = Get-CloudflareA $PinHost
+            if ($ip) {
+                $script:CfIp = $ip
+                $pinTo = '{0}:443:{1}' -f $PinHost, $ip
+                $code = Get-HttpCode -Url $Url -MaxTime 10 -Resolve $pinTo
+                $rc = $LASTEXITCODE
+                if ($code -eq '200') { $script:Pin = $pinTo }
+            }
         }
         $script:LastResult = "HTTP $code, curl exit $rc"
         if ($code -eq '200') { return $true }
@@ -683,20 +689,23 @@ Step '11. VERIFY public'
 # Cloudflare's own resolver has the name; if this PC still cannot resolve it, check through
 # the address Cloudflare returned.
 $Pin = ''
-$PinTo = ''
+$PinHost = ''
 $CfIp = ''
 if ($PublicUrl -like 'https://*') {
     $PublicHost = $PublicUrl.Substring(8)
+    $PinHost = $PublicHost
+    $unreachable = $false
     for ($i = 0; $i -lt 30; $i++) {
         $CfIp = Get-CloudflareA $PublicHost
-        if ($null -eq $CfIp) { $CfIp = ''; break }   # 1.1.1.1 unreachable from this network
+        if ($null -eq $CfIp) { $CfIp = ''; $unreachable = $true; break }   # 1.1.1.1 unreachable from this network
         if ($CfIp) { break }
         Start-Sleep -Seconds 2
     }
-    if ($CfIp) { $PinTo = '{0}:443:{1}' -f $PublicHost, $CfIp; Info "Cloudflare's resolver has $PublicHost ($CfIp)" }
-    else { Info "Cloudflare's resolver (1.1.1.1) did not answer for $PublicHost; checking directly" }
+    if ($CfIp) { Info "Cloudflare's resolver has $PublicHost ($CfIp)" }
+    elseif ($unreachable) { Info "Cloudflare's resolver (1.1.1.1) is not reachable from here; checking directly" }
+    else { Info "Cloudflare's resolver has no record for $PublicHost yet; checking anyway" }
 }
-if (-not (Wait-Http200 "$PublicUrl/api/health" 180 $PinTo)) {
+if (-not (Wait-Http200 "$PublicUrl/api/health" 180 $PinHost)) {
     Show-LogTail (Join-Path $InstallDir 'logs\memory-tunnel.err.log')
     $hint = ''
     if (-not $Sandbox -and -not $CfIp) {
