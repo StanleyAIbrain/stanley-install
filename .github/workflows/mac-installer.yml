@@ -67,17 +67,15 @@ jobs:
           lsof -nP -iTCP:$PORT -sTCP:LISTEN
           if lsof -nP -iTCP:$PORT -sTCP:LISTEN | awk 'NR>1{print $9}' | grep -v '^127\.0\.0\.1:'; then echo "listening beyond localhost"; exit 1; fi
 
-      - name: mDNS (LAN advertising) report
+      - name: No LAN advertising (mDNS off)
         run: |
-          # Report only in the baseline; the fix branch turns this into a hard check.
+          grep -q '^export MCP_MDNS_ENABLED=false$' "$INSTALL_DIR/memory-server.sh" || { echo "launcher does not turn mDNS off"; exit 1; }
           PIDS="$(pgrep -f "$INSTALL_DIR/memory-venv" | tr '\n' ',' | sed 's/,$//')"
-          echo "brain pids: $PIDS"
-          if [ -n "$PIDS" ] && lsof -nP -iUDP:5353 -a -p "$PIDS" 2>/dev/null | grep -q .; then
-            echo "BRAIN IS ADVERTISING ON THE LAN (mDNS, UDP 5353)"
-            lsof -nP -iUDP:5353 -a -p "$PIDS"
-          else
-            echo "no mDNS socket held by brain"
+          echo "brain pids: $PIDS"; [ -n "$PIDS" ]
+          if lsof -nP -iUDP:5353 -a -p "$PIDS" 2>/dev/null | grep -q .; then
+            lsof -nP -iUDP:5353 -a -p "$PIDS"; echo "BRAIN IS ADVERTISING ON THE LAN (mDNS, UDP 5353)"; exit 1
           fi
+          echo "no mDNS socket held by brain"
 
       - name: Crash -> launchd KeepAlive restarts it
         run: |

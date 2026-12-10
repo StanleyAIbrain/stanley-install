@@ -11,6 +11,9 @@ source {{INSTALL_DIR}}/memory-venv/bin/activate
 export MCP_HTTP_PORT={{PORT}}
 export MCP_SSE_PORT={{PORT}}
 export MCP_HTTP_HOST=127.0.0.1
+# No LAN advertising: the engine announces itself over mDNS (Bonjour) by default, telling
+# every device on the network a Brain is here. The tunnel is the only way in.
+export MCP_MDNS_ENABLED=false
 
 # --- Storage: self-contained under the install dir ---
 # NOTE: explicitly set so the service NEVER falls back to the macOS default
