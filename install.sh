@@ -117,6 +117,9 @@ else
   fi
   [ -n "${BASE_DOMAIN:-}" ] || die "No base domain."
   BRAIN_HOSTNAME="${BRAIN_HOSTNAME:-brain.$BASE_DOMAIN}"
+  # It lands in a YAML config, a sed substitution and a DNS record: letters, digits, dots, dashes only.
+  printf '%s' "$BRAIN_HOSTNAME" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$' \
+    || die "'$BRAIN_HOSTNAME' is not a valid hostname (letters, digits, dots and dashes only; e.g. brain.yourcompany.com)."
   c_grn "  ✓ brain hostname: $BRAIN_HOSTNAME"
 fi
 
