@@ -28,9 +28,15 @@
 #   STANLEY_PYTHON     path to a Python 3.13 x64 python.exe to use
 #   STANLEY_NEW_KEY    default: 0  (1 = mint a new API key even if one exists)
 #   SKIP_POWER         default: 0  (1 = do not change sleep settings)
+#   SANDBOX_PUBLIC     default: 1  (sandbox only: 0 = skip the quick tunnel; "public" checks run
+#                      against localhost. Cloudflare rate-limits quick tunnels, so CI uses this
+#                      for its reinstall pass.)
+#
+# -LibraryOnly: define the functions and read config, then stop (used by windows\tests\ci-extras.ps1).
 #
 # ASCII only on purpose: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
 # ============================================================================
+param([switch]$LibraryOnly)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is 10x slower with the progress bar
 
@@ -181,45 +187,7 @@ function Test-WritableByUsers([string]$Dir) {
     return $false
 }
 
-# ---- locate the package (shared files live in the repo root next to install.sh) ----
-$WinDir = $PSScriptRoot
-$RepoRoot = Split-Path -Parent $WinDir
-
-# ---- config (defaults = production) ----
-$InstallDir   = Get-EnvOr 'INSTALL_DIR' (Join-Path $env:USERPROFILE 'stanley-ai')
-$Port         = [int](Get-EnvOr 'PORT' '8765')
-$TunnelName   = Get-EnvOr 'TUNNEL_NAME' 'stanley-brain'
-$Sandbox      = (Get-EnvOr 'SANDBOX' '0') -eq '1'
-# CI only: SANDBOX_PUBLIC=0 skips the throwaway quick tunnel (Cloudflare rate-limits them, 429).
-$SandboxLocalOnly = $Sandbox -and ((Get-EnvOr 'SANDBOX_PUBLIC' '1') -eq '0')
-$AssumeYes    = (Get-EnvOr 'ASSUME_YES' '0') -eq '1'
-$RunAs        = (Get-EnvOr 'STANLEY_RUN_AS' 'auto').ToLower()
-$TaskBrain    = Get-EnvOr 'STANLEY_TASK_BRAIN' 'StanleyAI Memory Server'
-$TaskTunnel   = Get-EnvOr 'STANLEY_TASK_TUNNEL' 'StanleyAI Memory Tunnel'
-$NewKey       = (Get-EnvOr 'STANLEY_NEW_KEY' '0') -eq '1'
-$SkipPower    = (Get-EnvOr 'SKIP_POWER' '0') -eq '1'
-$BaseDomain   = Get-EnvOr 'BASE_DOMAIN' ''
-$BrainHostname = Get-EnvOr 'BRAIN_HOSTNAME' ''
-$InstallDir   = [IO.Path]::GetFullPath($InstallDir)
-$BinDir       = Join-Path $InstallDir 'bin'
-$KeyFile      = Join-Path $InstallDir 'memory-server-api-key.txt'
-$env:PYTHONUTF8 = '1'          # the hardening tool reads UTF-8 sources with open()
-$env:PYTHONIOENCODING = 'utf-8'
-
-if ($TunnelName -notmatch '^[A-Za-z0-9._-]+$') { Die "TUNNEL_NAME may only use letters, digits, dot, dash, underscore." }
-if ($TaskBrain -notmatch '^[A-Za-z0-9 ._-]+$' -or $TaskTunnel -notmatch '^[A-Za-z0-9 ._-]+$') { Die 'Task names may only use letters, digits, spaces, dot, dash, underscore.' }
-
-# ============================================================================
-Step '1. Preflight'
-$arch = $env:PROCESSOR_ARCHITECTURE
-if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
-if ($arch -eq 'ARM64') { Die 'Windows on ARM is not supported yet (one pinned package has no ARM build). Use an x64 PC or a Mac.' }
-if ($arch -ne 'AMD64') { Die "64-bit Windows (x64) required; this PC reports $arch." }
-if ([Environment]::OSVersion.Version.Major -lt 10) { Die 'Windows 10 or 11 required.' }
-if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) { Die 'curl.exe not found (ships with Windows 10 1803+). Update Windows.' }
-$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-Ok ("Windows {0} x64, PowerShell {1}, admin: {2}" -f [Environment]::OSVersion.Version, $PSVersionTable.PSVersion, $IsAdmin)
-
+# ---- Python discovery ----
 function Test-Python313([string]$Exe) {
     if (-not $Exe) { return $false }
     if (-not (Test-Path -LiteralPath $Exe)) { return $false }
@@ -251,8 +219,125 @@ function Install-PythonWithWinget {
         '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
     if ($wc -ne 0) { Warn "winget exited with code $wc" }
 }
-# STANLEY_TEST_FORCE_WINGET=1 is a CI hook: exercise the winget path even when Python exists.
-if ((Get-EnvOr 'STANLEY_TEST_FORCE_WINGET' '0') -eq '1') { Install-PythonWithWinget }
+
+# ---- cloudflared ----
+# Always our own verified copy inside the locked install folder: a cloudflared found on PATH may
+# be a package-manager shim (not Cloudflare-signed) or sit in a folder other users can change.
+# CI confirmed (Dec 9 2026) the official Windows build is Authenticode-signed by Cloudflare, Inc.
+function Test-CloudflareSigned([string]$Path) {
+    $s = Get-AuthenticodeSignature -FilePath $Path
+    return ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|,\s*)O="?Cloudflare, Inc\.')
+}
+
+# ---- background tasks + tunnel config (use $InstallDir, $Port, $RunAs, $BrainHostname, $Cf) ----
+function Register-BrainTask([string]$Name, [string]$ScriptPath) {
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $ScriptPath
+    $action = New-ScheduledTaskAction -Execute $ps -Argument $argLine -WorkingDirectory $InstallDir
+    # ExecutionTimeLimit 0 = no limit (the default 72h would kill Brain on day 3).
+    # Priority 4 = normal; the task default (7) runs Brain and its children below normal CPU and I/O.
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew `
+        -Priority 4
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    # Watchdog: also try every 5 minutes. IgnoreNew makes it a no-op while Brain runs; if the
+    # supervisor itself ever dies, or a Fast Startup power-on skips the boot trigger (Windows 10/11
+    # "Shut down" is really hibernation), Brain is back within 5 minutes.
+    $watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $script:RegisteredAs = $RunAs
+    if ($RunAs -eq 'startup') {
+        try {
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+            $trigger = New-ScheduledTaskTrigger -AtStartup
+            Register-ScheduledTask -TaskName $Name -Action $action -Trigger @($trigger, $watchdog) -Settings $settings -Principal $principal -Force | Out-Null
+            return
+        } catch {
+            Warn ("start-at-boot registration failed ({0}); falling back to start-at-login." -f $_.Exception.Message)
+            $script:RegisteredAs = 'logon'
+        }
+    }
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    Register-ScheduledTask -TaskName $Name -Action $action -Trigger @($trigger, $watchdog) -Settings $settings -Principal $principal -Force | Out-Null
+}
+
+# Named-tunnel config (production path; CI also runs it against a dummy tunnel).
+function Write-TunnelConfig([string]$TunnelId, [string]$CredsPath) {
+    # YAML single-quoted string: a literal apostrophe in the path is written as two.
+    $credsYaml = $CredsPath.Replace('\', '/').Replace("'", "''")
+    $cfg = "tunnel: $TunnelId`ncredentials-file: '$credsYaml'`ningress:`n  - hostname: $BrainHostname`n    service: http://127.0.0.1:$Port`n  - service: http_status:404`n"
+    $file = Join-Path $InstallDir 'config-memory.yml'
+    Write-Utf8NoBom $file $cfg
+    if ((Invoke-Native $Cf @('tunnel', '--config', $file, 'ingress', 'validate')) -ne 0) { Die 'cloudflared rejected the tunnel config.' }
+    Ok 'tunnel config written and validated'
+}
+
+# Start a task and confirm it is actually running. A boot-time (S4U) task can register fine and
+# still fail to log on (domain policy, some Microsoft/Azure AD accounts): then fall back to logon.
+function Start-BrainTask([string]$Name, [string]$ScriptPath) {
+    Start-ScheduledTask -TaskName $Name
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Seconds 1
+        if ((Get-ScheduledTask -TaskName $Name).State -eq 'Running') { return }
+    }
+    $last = (Get-ScheduledTaskInfo -TaskName $Name).LastTaskResult
+    if ($script:RegisteredAs -eq 'startup') {
+        Warn ("start-at-boot task did not start (result {0}); falling back to start-at-login." -f $last)
+        # Stop a slow-starting S4U instance first, or two supervisors could fight over the port.
+        Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+        $script:RunAs = 'logon'
+        Register-BrainTask $Name $ScriptPath
+        Start-ScheduledTask -TaskName $Name
+        Start-Sleep -Seconds 5
+        if ((Get-ScheduledTask -TaskName $Name).State -eq 'Running') { return }
+        $last = (Get-ScheduledTaskInfo -TaskName $Name).LastTaskResult
+    }
+    Die ("task '{0}' will not start (last result {1}). Open Task Scheduler to see why." -f $Name, $last)
+}
+
+
+# ---- locate the package (shared files live in the repo root next to install.sh) ----
+$WinDir = $PSScriptRoot
+$RepoRoot = Split-Path -Parent $WinDir
+
+# ---- config (defaults = production) ----
+$InstallDir   = Get-EnvOr 'INSTALL_DIR' (Join-Path $env:USERPROFILE 'stanley-ai')
+$Port         = [int](Get-EnvOr 'PORT' '8765')
+$TunnelName   = Get-EnvOr 'TUNNEL_NAME' 'stanley-brain'
+$Sandbox      = (Get-EnvOr 'SANDBOX' '0') -eq '1'
+# SANDBOX_PUBLIC=0 (sandbox only) skips the throwaway quick tunnel; see the header.
+$SandboxLocalOnly = $Sandbox -and ((Get-EnvOr 'SANDBOX_PUBLIC' '1') -eq '0')
+$AssumeYes    = (Get-EnvOr 'ASSUME_YES' '0') -eq '1'
+$RunAs        = (Get-EnvOr 'STANLEY_RUN_AS' 'auto').ToLower()
+$TaskBrain    = Get-EnvOr 'STANLEY_TASK_BRAIN' 'StanleyAI Memory Server'
+$TaskTunnel   = Get-EnvOr 'STANLEY_TASK_TUNNEL' 'StanleyAI Memory Tunnel'
+$NewKey       = (Get-EnvOr 'STANLEY_NEW_KEY' '0') -eq '1'
+$SkipPower    = (Get-EnvOr 'SKIP_POWER' '0') -eq '1'
+$BaseDomain   = Get-EnvOr 'BASE_DOMAIN' ''
+$BrainHostname = Get-EnvOr 'BRAIN_HOSTNAME' ''
+$InstallDir   = [IO.Path]::GetFullPath($InstallDir)
+$BinDir       = Join-Path $InstallDir 'bin'
+$KeyFile      = Join-Path $InstallDir 'memory-server-api-key.txt'
+$env:PYTHONUTF8 = '1'          # the hardening tool reads UTF-8 sources with open()
+$env:PYTHONIOENCODING = 'utf-8'
+
+if ($TunnelName -notmatch '^[A-Za-z0-9._-]+$') { Die "TUNNEL_NAME may only use letters, digits, dot, dash, underscore." }
+if ($TaskBrain -notmatch '^[A-Za-z0-9 ._-]+$' -or $TaskTunnel -notmatch '^[A-Za-z0-9 ._-]+$') { Die 'Task names may only use letters, digits, spaces, dot, dash, underscore.' }
+
+# Dot-sourced by windows\tests\ci-extras.ps1 for its functions and config only: stop here.
+if ($LibraryOnly) { return }
+
+# ============================================================================
+Step '1. Preflight'
+$arch = $env:PROCESSOR_ARCHITECTURE
+if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
+if ($arch -eq 'ARM64') { Die 'Windows on ARM is not supported yet (one pinned package has no ARM build). Use an x64 PC or a Mac.' }
+if ($arch -ne 'AMD64') { Die "64-bit Windows (x64) required; this PC reports $arch." }
+if ([Environment]::OSVersion.Version.Major -lt 10) { Die 'Windows 10 or 11 required.' }
+if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) { Die 'curl.exe not found (ships with Windows 10 1803+). Update Windows.' }
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Ok ("Windows {0} x64, PowerShell {1}, admin: {2}" -f [Environment]::OSVersion.Version, $PSVersionTable.PSVersion, $IsAdmin)
+
 $Py = Find-Python313
 if (-not $Py) {
     Install-PythonWithWinget
@@ -400,13 +485,6 @@ Ok 'reliability layer staged (guard + log-redact + tag-governance)'
 
 # ============================================================================
 Step '5. cloudflared'
-# Always our own verified copy inside the locked install folder: a cloudflared found on PATH may
-# be a package-manager shim (not Cloudflare-signed) or sit in a folder other users can change.
-# CI confirmed (Dec 9 2026) the official Windows build is Authenticode-signed by Cloudflare, Inc.
-function Test-CloudflareSigned([string]$Path) {
-    $s = Get-AuthenticodeSignature -FilePath $Path
-    return ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|,\s*)O="?Cloudflare, Inc\.')
-}
 $Cf = Join-Path $BinDir 'cloudflared.exe'
 if ((Test-Path $Cf) -and -not (Test-CloudflareSigned $Cf)) {
     Warn 'existing cloudflared copy failed the signature check; replacing it'
@@ -432,71 +510,6 @@ Copy-Item -Force (Join-Path $WinDir 'run-brain.ps1') $InstallDir
 Copy-Item -Force (Join-Path $WinDir 'run-tunnel.ps1') $InstallDir
 Copy-Item -Force (Join-Path $WinDir 'uninstall.ps1') $InstallDir
 Get-ChildItem -Path $InstallDir -Filter '*.ps1' | Unblock-File -ErrorAction SilentlyContinue
-
-function Register-BrainTask([string]$Name, [string]$ScriptPath) {
-    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $ScriptPath
-    $action = New-ScheduledTaskAction -Execute $ps -Argument $argLine -WorkingDirectory $InstallDir
-    # ExecutionTimeLimit 0 = no limit (the default 72h would kill Brain on day 3).
-    # Priority 4 = normal; the task default (7) runs Brain and its children below normal CPU and I/O.
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew `
-        -Priority 4
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    # Watchdog: also try every 5 minutes. IgnoreNew makes it a no-op while Brain runs; if the
-    # supervisor itself ever dies, or a Fast Startup power-on skips the boot trigger (Windows 10/11
-    # "Shut down" is really hibernation), Brain is back within 5 minutes.
-    $watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
-    $script:RegisteredAs = $RunAs
-    if ($RunAs -eq 'startup') {
-        try {
-            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
-            $trigger = New-ScheduledTaskTrigger -AtStartup
-            Register-ScheduledTask -TaskName $Name -Action $action -Trigger @($trigger, $watchdog) -Settings $settings -Principal $principal -Force | Out-Null
-            return
-        } catch {
-            Warn ("start-at-boot registration failed ({0}); falling back to start-at-login." -f $_.Exception.Message)
-            $script:RegisteredAs = 'logon'
-        }
-    }
-    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-    Register-ScheduledTask -TaskName $Name -Action $action -Trigger @($trigger, $watchdog) -Settings $settings -Principal $principal -Force | Out-Null
-}
-
-# Named-tunnel config, shared by the production path and the CI tunnel test.
-function Write-TunnelConfig([string]$TunnelId, [string]$CredsPath) {
-    # YAML single-quoted string: a literal apostrophe in the path is written as two.
-    $credsYaml = $CredsPath.Replace('\', '/').Replace("'", "''")
-    $cfg = "tunnel: $TunnelId`ncredentials-file: '$credsYaml'`ningress:`n  - hostname: $BrainHostname`n    service: http://127.0.0.1:$Port`n  - service: http_status:404`n"
-    $file = Join-Path $InstallDir 'config-memory.yml'
-    Write-Utf8NoBom $file $cfg
-    if ((Invoke-Native $Cf @('tunnel', '--config', $file, 'ingress', 'validate')) -ne 0) { Die 'cloudflared rejected the tunnel config.' }
-    Ok 'tunnel config written and validated'
-}
-
-# Start a task and confirm it is actually running. A boot-time (S4U) task can register fine and
-# still fail to log on (domain policy, some Microsoft/Azure AD accounts): then fall back to logon.
-function Start-BrainTask([string]$Name, [string]$ScriptPath) {
-    Start-ScheduledTask -TaskName $Name
-    for ($i = 0; $i -lt 20; $i++) {
-        Start-Sleep -Seconds 1
-        if ((Get-ScheduledTask -TaskName $Name).State -eq 'Running') { return }
-    }
-    $last = (Get-ScheduledTaskInfo -TaskName $Name).LastTaskResult
-    if ($script:RegisteredAs -eq 'startup') {
-        Warn ("start-at-boot task did not start (result {0}); falling back to start-at-login." -f $last)
-        # Stop a slow-starting S4U instance first, or two supervisors could fight over the port.
-        Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
-        $script:RunAs = 'logon'
-        Register-BrainTask $Name $ScriptPath
-        Start-ScheduledTask -TaskName $Name
-        Start-Sleep -Seconds 5
-        if ((Get-ScheduledTask -TaskName $Name).State -eq 'Running') { return }
-        $last = (Get-ScheduledTaskInfo -TaskName $Name).LastTaskResult
-    }
-    Die ("task '{0}' will not start (last result {1}). Open Task Scheduler to see why." -f $Name, $last)
-}
 
 $MemExe = Join-Path $Venv 'Scripts\memory.exe'
 Stop-FromPidFile (Join-Path $InstallDir 'memory-server.pid') @($MemExe)
@@ -578,20 +591,6 @@ if ($Sandbox) {
         Die ('quick tunnel URL not obtained after {0} attempts (Cloudflare rate-limits quick tunnels; the production path is unaffected).' -f $backoff.Count)
     }
     if (-not $SandboxLocalOnly) { Ok "quick tunnel: $PublicUrl" }
-    # CI hook: run the production tunnel plumbing (config render + validate, tunnel task,
-    # run-tunnel.ps1) against a dummy tunnel. It cannot connect, but every local piece is real.
-    if ((Get-EnvOr 'STANLEY_TEST_TUNNEL_TASK' '0') -eq '1') {
-        Step '10 (TEST). Named-tunnel plumbing against a dummy tunnel'
-        $fakeId = [guid]::NewGuid().ToString()
-        $fakeCreds = Join-Path $InstallDir "test-tunnel-$fakeId.json"
-        Write-Utf8NoBom $fakeCreds ('{"AccountTag":"00000000000000000000000000000000","TunnelSecret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","TunnelID":"' + $fakeId + '"}')
-        Write-TunnelConfig $fakeId $fakeCreds
-        Stop-ScheduledTask -TaskName $TaskTunnel -ErrorAction SilentlyContinue
-        Stop-FromPidFile (Join-Path $InstallDir 'memory-tunnel.pid') @($Cf)
-        Register-BrainTask $TaskTunnel (Join-Path $InstallDir 'run-tunnel.ps1')
-        Start-BrainTask $TaskTunnel (Join-Path $InstallDir 'run-tunnel.ps1')
-        Ok "tunnel task '$TaskTunnel' registered and running (dummy tunnel; it will not connect)"
-    }
 } else {
     Step '8. cloudflared tunnel login (one browser click)'
     $Cert = Join-Path $env:USERPROFILE '.cloudflared\cert.pem'

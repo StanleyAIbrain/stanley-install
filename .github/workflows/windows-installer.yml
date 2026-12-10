@@ -3,8 +3,10 @@ name: windows-installer
 # Proves windows/install.ps1 end to end on fresh Windows machines, under Windows
 # PowerShell 5.1 (what every Windows 10/11 PC ships with). Sandbox mode = a throwaway
 # Cloudflare quick tunnel, so no account, DNS or live brain is ever touched. The
-# production named-tunnel plumbing is exercised against a dummy tunnel (it cannot
-# connect, but the config, validation, task and supervisor are the real code).
+# installer itself has no test switches: windows/tests/ci-extras.ps1 dot-sources it and
+# drives its real functions for the winget Python path and for the production named-tunnel
+# plumbing against a dummy tunnel (it cannot connect, but the config, validation, task and
+# supervisor are the real code).
 
 on:
   push:
@@ -20,16 +22,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Default install folder inside the user profile; installer must run winget for Python.
+          # Default install folder inside the user profile; Python 3.13 comes from winget.
           - os: windows-2025
-            python: installer
+            python: winget
             install_dir: ''
-            force_winget: '1'
           # Install folder outside the profile (gets locked down); Python already on PATH.
           - os: windows-2022
             python: setup
             install_dir: 'C:\sb\stanley-ai'
-            force_winget: '0'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     env:
@@ -37,8 +37,6 @@ jobs:
       ASSUME_YES: '1'
       PORT: '8799'
       INSTALL_DIR: ${{ matrix.install_dir }}
-      STANLEY_TEST_FORCE_WINGET: ${{ matrix.force_winget }}
-      STANLEY_TEST_TUNNEL_TASK: '1'
     defaults:
       run:
         shell: powershell
@@ -89,19 +87,35 @@ jobs:
           Write-Host 'covenant guard: 0 on safe flags, 78 on drift'
           $global:LASTEXITCODE = 0
 
+      - name: Python 3.13 through the installer's own winget function
+        if: matrix.python == 'winget'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\ci-extras.ps1 -Mode winget
+          if ($LASTEXITCODE -ne 0) { throw "winget path failed ($LASTEXITCODE)" }
+
       - name: Install (sandbox) exactly as a person would run it
         run: |
           $ErrorActionPreference = 'Continue'
           powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1
           if ($LASTEXITCODE -ne 0) { throw "installer exited $LASTEXITCODE" }
 
-      - name: The installer's own winget Python install worked
-        if: matrix.force_winget == '1'
+      - name: Brain runs on the winget Python
+        if: matrix.python == 'winget'
         run: |
           $ErrorActionPreference = 'Continue'
-          $p = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'
-          if (-not (Test-Path $p)) { throw "winget did not install Python 3.13 at $p" }
-          & $p --version
+          $cfg = Get-Content "$env:CI_DIR\memory-venv\pyvenv.cfg"
+          $cfg
+          $vbase = (($cfg | Where-Object { $_ -match '^home\s*=' }) -replace '^home\s*=\s*', '').Trim().TrimEnd('\')
+          $want = (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313').TrimEnd('\')
+          if ($vbase -ne $want) { throw "venv is built on $vbase, expected the winget Python at $want" }
+          Write-Host "venv base Python: $vbase"
+
+      - name: Production named-tunnel plumbing against a dummy tunnel
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\ci-extras.ps1 -Mode tunnel
+          if ($LASTEXITCODE -ne 0) { throw "tunnel plumbing failed ($LASTEXITCODE)" }
 
       - name: Background tasks are registered right (boot, watchdog, no time limit, localhost only)
         run: |
@@ -144,6 +158,10 @@ jobs:
           $m = Get-ChildItem "$d\hf-cache" -Recurse -Directory -Filter 'models--sentence-transformers--all-MiniLM-L6-v2' -ErrorAction SilentlyContinue
           if (-not $m) { Get-ChildItem "$d\hf-cache" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName; throw 'model not cached under the install folder' }
           Write-Host "model cached at $($m[0].FullName)"
+          # ...and NOT in the profile's default caches (a second copy would mean HF_HOME was ignored).
+          $stray = Get-ChildItem "$env:USERPROFILE\.cache" -Recurse -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*all-MiniLM-L6-v2*' }
+          if ($stray) { $stray | Select-Object FullName; throw 'model also downloaded into the profile cache' }
+          Write-Host 'no copy in the profile cache'
 
       - name: The API key never lands in the logs (log-redact shim live)
         run: |
