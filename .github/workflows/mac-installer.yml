@@ -59,7 +59,8 @@ jobs:
           # Python test cannot, so pin it in /etc/hosts (CI only) to Cloudflare's own answer.
           HOST="${BASE#https://}"
           if ! python3 -c 'import socket,sys; socket.getaddrinfo(sys.argv[1], 443)' "$HOST" 2>/dev/null; then
-            IP="$(dig +short "$HOST" A @1.1.1.1 | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -1)"
+            IP="$(dig +short "$HOST" A @1.1.1.1 | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -1 || true)"
+            [ -n "$IP" ] || { echo "runner cannot resolve $HOST and 1.1.1.1 has no address for it"; exit 1; }
             echo "runner DNS cannot resolve $HOST yet; pinning $IP for the test"
             echo "$IP $HOST" | sudo tee -a /etc/hosts >/dev/null
             sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder || true
@@ -128,7 +129,7 @@ jobs:
         run: |
           BEFORE="$(cat "$INSTALL_DIR/memory-server-api-key.txt")"
           launchctl unload "$HOME/Library/LaunchAgents/$LAUNCHD_LABEL_BRAIN.plist"
-          if [ -f "$INSTALL_DIR/quick-tunnel.pid" ]; then kill "$(cat "$INSTALL_DIR/quick-tunnel.pid")" 2>/dev/null || true; fi
+          if [ -f "$INSTALL_DIR/quick-tunnel.pid" ]; then kill "$(cat "$INSTALL_DIR/quick-tunnel.pid")" 2>/dev/null || true; rm -f "$INSTALL_DIR/quick-tunnel.pid"; fi
           # No second quick tunnel (Cloudflare rate-limits them); the public path was proven above.
           SANDBOX_PUBLIC=0 ./install.sh > "$RUNNER_TEMP/rerun.log" 2>&1 || { grep -v 'api_key=' "$RUNNER_TEMP/rerun.log" | tail -40; exit 1; }
           grep -E '▶|✓|✗|reusing' "$RUNNER_TEMP/rerun.log" | grep -v 'api_key=' || true
@@ -152,4 +153,4 @@ jobs:
         if: always()
         run: |
           launchctl unload "$HOME/Library/LaunchAgents/$LAUNCHD_LABEL_BRAIN.plist" 2>/dev/null || true
-          [ -f "$INSTALL_DIR/quick-tunnel.pid" ] && kill "$(cat "$INSTALL_DIR/quick-tunnel.pid")" 2>/dev/null || true
+          if [ -f "$INSTALL_DIR/quick-tunnel.pid" ]; then kill "$(cat "$INSTALL_DIR/quick-tunnel.pid")" 2>/dev/null || true; rm -f "$INSTALL_DIR/quick-tunnel.pid"; fi

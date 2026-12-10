@@ -212,16 +212,26 @@ launchctl load -w "$LA_DIR/$LAUNCHD_LABEL_BRAIN.plist"
 launchctl kickstart "gui/$(id -u)/$LAUNCHD_LABEL_BRAIN" 2>/dev/null \
   || launchctl start "$LAUNCHD_LABEL_BRAIN" 2>/dev/null || true
 c_grn "  ✓ brain launched via launchd ($LAUNCHD_LABEL_BRAIN)"
-# From here on a failure stops Brain before exiting: otherwise launchd KeepAlive keeps a
-# half-installed Brain running (or crash-looping) and the clobber guard blocks every rerun.
-fail_after_launch() {
-  launchctl unload "$LA_DIR/$LAUNCHD_LABEL_BRAIN.plist" 2>/dev/null || true
-  if [ "$SANDBOX" = "1" ] && [ -f "$INSTALL_DIR/quick-tunnel.pid" ]; then
+# From here on ANY failure (a check, a set -e exit, Ctrl-C at the Cloudflare login) stops Brain
+# before exiting: otherwise launchd KeepAlive keeps a half-installed Brain running (or
+# crash-looping) and the clobber guard blocks every rerun.
+stop_quick_tunnel() {
+  if [ -f "$INSTALL_DIR/quick-tunnel.pid" ]; then
     kill "$(cat "$INSTALL_DIR/quick-tunnel.pid")" 2>/dev/null || true
+    rm -f "$INSTALL_DIR/quick-tunnel.pid"
   fi
-  die "$1
-     Brain was stopped so you can rerun ./install.sh once this is fixed (key and memories are kept)."
 }
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    launchctl unload "$LA_DIR/$LAUNCHD_LABEL_BRAIN.plist" 2>/dev/null || true
+    if [ "$SANDBOX" = "1" ]; then stop_quick_tunnel; fi
+    c_red "  Brain was stopped so you can rerun ./install.sh once this is fixed (key and memories are kept)."
+  fi
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM HUP
+fail_after_launch() { die "$1"; }
 
 # ============================================================================
 step "6. VERIFY brain locally (fresh empty DB)"
@@ -323,15 +333,30 @@ else
   TUNNEL_UUID="$(cloudflared tunnel list 2>/dev/null | awk -v n="$TUNNEL_NAME" '$2==n && !f {print $1; f=1}' || true)"
   [ -n "$TUNNEL_UUID" ] || fail_after_launch "could not resolve tunnel UUID for $TUNNEL_NAME"
   TUNNEL_CREDS_FILE="$HOME/.cloudflared/$TUNNEL_UUID.json"
-  [ -f "$TUNNEL_CREDS_FILE" ] || fail_after_launch "Tunnel '$TUNNEL_NAME' exists in Cloudflare but its credentials file is not on this Mac ($TUNNEL_CREDS_FILE).
-     Use a new name (TUNNEL_NAME=stanley-brain-2) or delete the old tunnel in the Cloudflare dashboard, then rerun."
+  [ -f "$TUNNEL_CREDS_FILE" ] || fail_after_launch "Tunnel '$TUNNEL_NAME' already exists in this Cloudflare account, but its credentials file is not on this Mac ($TUNNEL_CREDS_FILE).
+     Another machine may be running it: do NOT delete it. Rerun with a new name, e.g. TUNNEL_NAME=stanley-brain-2 ./install.sh
+     (and if $BRAIN_HOSTNAME is already used by another Brain, also pick a new BRAIN_HOSTNAME)."
   c_grn "  ✓ tunnel $TUNNEL_NAME = $TUNNEL_UUID"
   step "9. Render tunnel config + runner + plist; route DNS; load"
   render "$TPL/config-memory.yml.tmpl" "$INSTALL_DIR/config-memory.yml"
   render "$TPL/memory-tunnel.sh.tmpl" "$INSTALL_DIR/memory-tunnel.sh"; chmod +x "$INSTALL_DIR/memory-tunnel.sh"
   render "$TPL/com.stanleyai.memory-tunnel.plist.tmpl" "$LA_DIR/$LAUNCHD_LABEL_TUNNEL.plist"
   plutil -lint "$LA_DIR/$LAUNCHD_LABEL_TUNNEL.plist" >/dev/null || fail_after_launch "tunnel plist failed lint"
-  cloudflared tunnel route dns "$TUNNEL_NAME" "$BRAIN_HOSTNAME" || true
+  # Check what route dns did instead of ignoring it: a hostname that already points elsewhere, or a
+  # login (cert.pem) for a different domain, otherwise surfaces minutes later as a vague public failure.
+  RD_RC=0; RD_OUT="$(cloudflared tunnel route dns "$TUNNEL_NAME" "$BRAIN_HOSTNAME" 2>&1)" || RD_RC=$?
+  printf '%s\n' "$RD_OUT" | tail -3 | sed 's/^/  /'
+  RD_HOST_RE="$(printf '%s' "$BRAIN_HOSTNAME" | sed 's/\./\\./g')"
+  if [ "$RD_RC" != "0" ] && printf '%s' "$RD_OUT" | grep -qi 'already exists'; then
+    fail_after_launch "$BRAIN_HOSTNAME already has a DNS record that points somewhere else.
+     If it belongs to an old, unused tunnel, delete that record in Cloudflare (DNS) and rerun.
+     If another Brain uses it, rerun with a different BRAIN_HOSTNAME."
+  elif printf '%s' "$RD_OUT" | grep -Eq "$RD_HOST_RE\.[A-Za-z]"; then
+    fail_after_launch "Cloudflare created the record inside a different domain (see above): this Mac's Cloudflare login
+     ($HOME/.cloudflared/cert.pem) belongs to another domain. Move that file aside and rerun to log in to the right one."
+  elif [ "$RD_RC" != "0" ]; then
+    c_red "  ! cloudflared could not confirm the DNS record for $BRAIN_HOSTNAME (above); the public check below will tell."
+  fi
   launchctl unload "$LA_DIR/$LAUNCHD_LABEL_TUNNEL.plist" 2>/dev/null || true
   launchctl load -w "$LA_DIR/$LAUNCHD_LABEL_TUNNEL.plist"
   PUBLIC_URL="https://$BRAIN_HOSTNAME"
@@ -363,7 +388,12 @@ if [ "${PUBLIC_URL#https://}" != "$PUBLIC_URL" ] && command -v dig >/dev/null 2>
 fi
 if ! wait_200 "$PUBLIC_URL/api/health" 180 "${CF_IP:+$PUBLIC_HOST:443:$CF_IP}"; then
   if [ "$SANDBOX" = "1" ] && [ -s "$INSTALL_DIR/quick-tunnel.log" ]; then tail -15 "$INSTALL_DIR/quick-tunnel.log" | sed 's/^/  /'; fi
-  fail_after_launch "public /api/health did not return 200 at $PUBLIC_URL within 3 minutes ($LAST_RESULT; Cloudflare resolver: ${CF_IP:-no address})."
+  HINT=""
+  [ "$SANDBOX" != "1" ] && [ -z "$CF_IP" ] && HINT="
+     Cloudflare's DNS has no record for $PUBLIC_HOST: check it exists in the Cloudflare dashboard (DNS)
+     for the right domain. If this Mac logged in to Cloudflare for another domain, move
+     $HOME/.cloudflared/cert.pem aside and rerun."
+  fail_after_launch "public /api/health did not return 200 at $PUBLIC_URL within 3 minutes ($LAST_RESULT; Cloudflare resolver: ${CF_IP:-no address}).$HINT"
 fi
 c_grn "  ✓ public /api/health → 200"
 [ -n "$PIN" ] && c_blu "  (this Mac's DNS has not picked up $PUBLIC_HOST yet; checked through Cloudflare's address. claude.ai is unaffected.)"
