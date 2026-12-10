@@ -178,8 +178,12 @@ fi
 step "4b. Install reliability layer (covenant guard + shims)"
 mkdir -p "$INSTALL_DIR/reliability"
 cp -R "$SCRIPT_DIR/update/reliability/covenant-guard.sh" "$INSTALL_DIR/reliability/covenant-guard.sh"
-cp -R "$SCRIPT_DIR/update/reliability/log-redact" "$INSTALL_DIR/reliability/log-redact"
-cp -R "$SCRIPT_DIR/update/reliability/tag-governance" "$INSTALL_DIR/reliability/tag-governance"
+# Copy folder contents ("src/." into "dst/"): plain "cp -R src dst" nests a second copy inside an
+# existing dst on a rerun and leaves the old shim in place.
+for shim in log-redact tag-governance; do
+  mkdir -p "$INSTALL_DIR/reliability/$shim"
+  cp -R "$SCRIPT_DIR/update/reliability/$shim/." "$INSTALL_DIR/reliability/$shim/"
+done
 chmod +x "$INSTALL_DIR/reliability/covenant-guard.sh"
 c_grn "  ✓ reliability layer staged (guard + log-redact + tag-governance)"
 
