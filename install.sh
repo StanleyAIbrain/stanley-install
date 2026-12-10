@@ -239,7 +239,8 @@ if [ "$SANDBOX" = "1" ]; then
     QTPID=$!; echo "$QTPID" > "$INSTALL_DIR/quick-tunnel.pid"; disown
     # wait up to 40s; bail early only if the process actually died (don't kill a live handshake)
     for _ in $(seq 1 40); do
-      PUBLIC_URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$INSTALL_DIR/quick-tunnel.log" | head -1 || true)"
+      # Skip api.trycloudflare.com: it appears in cloudflared's own error lines (e.g. HTTP 429).
+      PUBLIC_URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$INSTALL_DIR/quick-tunnel.log" | grep -v '^https://api\.' | head -1 || true)"
       [ -n "$PUBLIC_URL" ] && break
       kill -0 "$QTPID" 2>/dev/null || break
       sleep 1
