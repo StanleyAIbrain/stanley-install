@@ -181,8 +181,24 @@ c_grn "  ✓ brain launched via launchd ($LAUNCHD_LABEL_BRAIN)"
 
 # ============================================================================
 step "6. VERIFY brain locally (fresh empty DB)"
-curl --retry 60 --retry-delay 1 --retry-connrefused -s -o /dev/null \
-  -w "  /api/health → HTTP %{http_code}\n" "http://127.0.0.1:$PORT/api/health"
+# First boot loads torch and downloads the embedding model: allow up to 5 minutes, and if
+# Brain never answers, show why instead of exiting on a bare curl error.
+wait_200() {  # url seconds
+  local end=$(( $(date +%s) + $2 )) code
+  while [ "$(date +%s)" -lt "$end" ]; do
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$1" || true)"
+    [ "$code" = "200" ] && return 0
+    sleep 2
+  done
+  return 1
+}
+if ! wait_200 "http://127.0.0.1:$PORT/api/health" 300; then
+  for f in "$INSTALL_DIR/logs/memory-server.log" "$INSTALL_DIR/logs/memory-server.err"; do
+    [ -s "$f" ] && { echo "  --- last lines of $f ---"; tail -25 "$f" | sed 's/^/  /'; }
+  done
+  die "brain did not answer /api/health within 5 minutes (log above)."
+fi
+c_grn "  ✓ /api/health → 200"
 NK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT")"
 WK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" -H 'Content-Type: application/json' -H "Authorization: Bearer $API_KEY" -H "$ACCEPT" -d "$MCP_INIT")"
 echo "  no-key /mcp → $NK (expect 401)   with-key /mcp → $WK (expect 200)"
@@ -257,8 +273,11 @@ fi
 
 # ============================================================================
 step "10. VERIFY public"
-curl --retry 60 --retry-delay 2 --retry-all-errors -s -o /dev/null \
-  -w "  public /api/health → HTTP %{http_code}\n" "$PUBLIC_URL/api/health"
+if ! wait_200 "$PUBLIC_URL/api/health" 180; then
+  [ "$SANDBOX" = "1" ] && [ -s "$INSTALL_DIR/quick-tunnel.log" ] && tail -15 "$INSTALL_DIR/quick-tunnel.log" | sed 's/^/  /'
+  die "public /api/health did not return 200 at $PUBLIC_URL within 3 minutes."
+fi
+c_grn "  ✓ public /api/health → 200"
 PNK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PUBLIC_URL/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT")"
 PWK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PUBLIC_URL/mcp?api_key=$API_KEY" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT")"
 echo "  public no-key /mcp → $PNK (expect 401)   public ?api_key= → $PWK (expect 200)"
