@@ -289,12 +289,21 @@ if [ "$SANDBOX" = "1" ]; then
   c_grn "  ✓ quick tunnel: $PUBLIC_URL"
 else
   step "7. cloudflared tunnel login (one manual browser click)"
-  cloudflared tunnel login
+  # A rerun on a Mac that already logged in: "tunnel login" refuses to overwrite cert.pem and
+  # exits non-zero, which ended the install. Reuse the existing login instead.
+  if [ -f "$HOME/.cloudflared/cert.pem" ]; then
+    c_grn "  ✓ already logged in to Cloudflare ($HOME/.cloudflared/cert.pem); reusing it"
+  else
+    cloudflared tunnel login || fail_after_launch "Cloudflare login did not complete."
+  fi
   step "8. Create named tunnel"
   cloudflared tunnel create "$TUNNEL_NAME" || true
-  TUNNEL_UUID="$(cloudflared tunnel list 2>/dev/null | awk -v n="$TUNNEL_NAME" '$2==n{print $1; exit}')"
+  # No early "exit" in awk: under pipefail a SIGPIPE to cloudflared would fail the assignment.
+  TUNNEL_UUID="$(cloudflared tunnel list 2>/dev/null | awk -v n="$TUNNEL_NAME" '$2==n && !f {print $1; f=1}' || true)"
   [ -n "$TUNNEL_UUID" ] || fail_after_launch "could not resolve tunnel UUID for $TUNNEL_NAME"
   TUNNEL_CREDS_FILE="$HOME/.cloudflared/$TUNNEL_UUID.json"
+  [ -f "$TUNNEL_CREDS_FILE" ] || fail_after_launch "Tunnel '$TUNNEL_NAME' exists in Cloudflare but its credentials file is not on this Mac ($TUNNEL_CREDS_FILE).
+     Use a new name (TUNNEL_NAME=stanley-brain-2) or delete the old tunnel in the Cloudflare dashboard, then rerun."
   c_grn "  ✓ tunnel $TUNNEL_NAME = $TUNNEL_UUID"
   step "9. Render tunnel config + runner + plist; route DNS; load"
   render "$TPL/config-memory.yml.tmpl" "$INSTALL_DIR/config-memory.yml"
