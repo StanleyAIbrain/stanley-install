@@ -3,6 +3,8 @@ name: mac-installer
 # Proves install.sh end to end on fresh Apple Silicon Macs (GitHub macos-15 and macos-26 runners):
 # the same SANDBOX path Jason uses for test installs, so no Cloudflare account, DNS or
 # live brain is ever touched. CI-only launchd labels and port keep it isolated.
+# setup-python stays on purpose: it puts a Python 3.13 that cannot load SQLite extensions first
+# on PATH, the way a python.org install does on a client's Mac. The installer must skip it.
 
 on:
   push:
@@ -40,6 +42,14 @@ jobs:
 
       - name: Install (sandbox) exactly as a person would run it
         run: ./install.sh
+
+      - name: Brain runs on a Python that can load SQLite extensions (Homebrew's, not the first one on PATH)
+        run: |
+          # setup-python puts a 3.13 without extension loading first on PATH: the trap v1.6.0 fell into.
+          grep '^home' "$INSTALL_DIR/memory-venv/pyvenv.cfg"
+          H="$(awk -F' = ' '/^home/{print $2}' "$INSTALL_DIR/memory-venv/pyvenv.cfg")"
+          case "$H" in "$(brew --prefix)"/*) ;; *) echo "venv built on $H, expected Homebrew's python@3.13"; exit 1;; esac
+          "$INSTALL_DIR/memory-venv/bin/python" -c 'import sqlite3; c = sqlite3.connect(":memory:"); c.enable_load_extension(True); print("sqlite extensions: ok")'
 
       - name: Real round trip through the public tunnel (?api_key= like the claude.ai connector)
         run: |
