@@ -17,6 +17,7 @@
 #   LAUNCHD_LABEL_TUNNEL  default: com.stanleyai.memory-tunnel
 #   SANDBOX               default: 0   (1 = quick tunnel, no login/DNS, no prompts)
 #   ASSUME_YES            default: 0   (1 = non-interactive)
+#   STANLEY_PYTHON        path to a Python 3.13 (with SQLite extension support) to use
 #
 # Usage:
 #   ./install.sh                         # production, interactive
@@ -70,11 +71,26 @@ render(){
 step "1. Preflight"
 [ "$(uname)" = "Darwin" ] || die "macOS only."
 command -v brew >/dev/null || die "Homebrew required: https://brew.sh"
-PY="$(command -v python3.13 || true)"
-[ -n "$PY" ] || PY="$(command -v python3 || true)"
-[ -n "$PY" ] || die "Python 3.13+ required (brew install python@3.13)."
-PYV="$("$PY" -c 'import sys;print("%d.%d"%sys.version_info[:2])')"
-c_grn "  ✓ macOS, Homebrew, Python $PYV ($PY)"
+# Brain needs Python 3.13 that can load SQLite extensions (sqlite-vec). Homebrew's python@3.13
+# can; the python.org installer's build and some others cannot, and Brain would then crash at
+# startup with only a health timeout to show for it (CI, Dec 10 2026). Test, don't assume.
+py_ok() {
+  [ -n "${1:-}" ] && [ -x "$1" ] && "$1" -c 'import sys,sqlite3
+assert sys.version_info[:2] == (3, 13)
+c = sqlite3.connect(":memory:"); c.enable_load_extension(True)' >/dev/null 2>&1
+}
+BREW_PY="$(brew --prefix)/opt/python@3.13/bin/python3.13"
+PY=""
+for cand in "${STANLEY_PYTHON:-}" "$BREW_PY" "$(command -v python3.13 || true)" "$(command -v python3 || true)"; do
+  if py_ok "$cand"; then PY="$cand"; break; fi
+done
+if [ -z "$PY" ]; then
+  c_blu "  no Python 3.13 with SQLite extension support found; installing python@3.13 via brew…"
+  brew install python@3.13 || die "python@3.13 install failed."
+  py_ok "$BREW_PY" && PY="$BREW_PY"
+fi
+[ -n "$PY" ] || die "Python 3.13 with SQLite extension support required (brew install python@3.13), or point STANLEY_PYTHON at one."
+c_grn "  ✓ macOS, Homebrew, Python 3.13 with SQLite extensions ($PY)"
 command -v claude >/dev/null && c_grn "  ✓ Claude Code present" || c_red "  ! Claude Code not found (needed later for the plugin step)"
 if command -v cloudflared >/dev/null; then
   c_grn "  ✓ cloudflared $(cloudflared --version 2>/dev/null | awk '{print $3}')"
@@ -107,6 +123,11 @@ fi
 # ============================================================================
 step "3. Install dir + Python venv + pinned deps"
 mkdir -p "$INSTALL_DIR/logs" "$INSTALL_DIR/data/backups"
+# A venv left by an earlier run on an unsuitable Python would keep failing: set it aside.
+if [ -d "$INSTALL_DIR/memory-venv" ] && ! py_ok "$INSTALL_DIR/memory-venv/bin/python"; then
+  mv "$INSTALL_DIR/memory-venv" "$INSTALL_DIR/memory-venv.unusable-$(date +%Y%m%d%H%M%S)"
+  c_blu "  existing venv was built on an unsuitable Python; set aside, rebuilding"
+fi
 if [ ! -d "$INSTALL_DIR/memory-venv" ]; then
   "$PY" -m venv "$INSTALL_DIR/memory-venv"
 fi
