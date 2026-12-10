@@ -1,6 +1,6 @@
 name: mac-installer
 
-# Proves install.sh end to end on a fresh Apple Silicon Mac (GitHub macos-14 runner):
+# Proves install.sh end to end on fresh Apple Silicon Macs (GitHub macos-15 and macos-26 runners):
 # the same SANDBOX path Jason uses for test installs, so no Cloudflare account, DNS or
 # live brain is ever touched. CI-only launchd labels and port keep it isolated.
 
@@ -14,7 +14,11 @@ on:
 
 jobs:
   install:
-    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       SANDBOX: '1'
