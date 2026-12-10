@@ -225,10 +225,18 @@ fail_after_launch() {
 step "6. VERIFY brain locally (fresh empty DB)"
 # First boot loads torch and downloads the embedding model: allow up to 5 minutes, and if
 # Brain never answers, show why instead of exiting on a bare curl error.
-wait_200() {  # url seconds
-  local end=$(( $(date +%s) + $2 )) code
+PIN=""          # host:443:ip, set only if this Mac's DNS cannot resolve the new public hostname yet
+LAST_RESULT="" # last outcome of wait_200, shown when a check fails
+wait_200() {  # url seconds [host:443:ip to try when this Mac cannot resolve the host]
+  local end=$(( $(date +%s) + $2 )) code rc
+  LAST_RESULT="no answer"
   while [ "$(date +%s)" -lt "$end" ]; do
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$1" || true)"
+    rc=0; code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$1")" || rc=$?
+    if [ "$rc" = "6" ] && [ -n "${3:-}" ]; then   # 6 = could not resolve host
+      rc=0; code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$3" "$1")" || rc=$?
+      [ "$code" = "200" ] && PIN="$3"
+    fi
+    LAST_RESULT="HTTP $code, curl exit $rc"
     [ "$code" = "200" ] && return 0
     sleep 2
   done
@@ -238,7 +246,7 @@ if ! wait_200 "http://127.0.0.1:$PORT/api/health" 300; then
   for f in "$INSTALL_DIR/logs/memory-server.log" "$INSTALL_DIR/logs/memory-server.err"; do
     [ -s "$f" ] && { echo "  --- last lines of $f ---"; tail -25 "$f" | sed 's/^/  /'; }
   done
-  fail_after_launch "brain did not answer /api/health within 5 minutes (log above)."
+  fail_after_launch "brain did not answer /api/health within 5 minutes ($LAST_RESULT; log above)."
 fi
 c_grn "  ✓ /api/health → 200"
 NK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "http://127.0.0.1:$PORT/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT" || true)"
@@ -277,7 +285,7 @@ if [ "$SANDBOX" = "1" ]; then
   PUBLIC_URL=""
   for attempt in 1 2 3; do
     : > "$INSTALL_DIR/quick-tunnel.log"
-    nohup cloudflared tunnel --url "http://localhost:$PORT" > "$INSTALL_DIR/quick-tunnel.log" 2>&1 &
+    nohup cloudflared tunnel --url "http://127.0.0.1:$PORT" > "$INSTALL_DIR/quick-tunnel.log" 2>&1 &
     QTPID=$!; echo "$QTPID" > "$INSTALL_DIR/quick-tunnel.pid"; disown
     # wait up to 40s; bail early only if the process actually died (don't kill a live handshake)
     for _ in $(seq 1 40); do
@@ -325,13 +333,35 @@ fi
 
 # ============================================================================
 step "10. VERIFY public"
-if ! wait_200 "$PUBLIC_URL/api/health" 180; then
-  [ "$SANDBOX" = "1" ] && [ -s "$INSTALL_DIR/quick-tunnel.log" ] && tail -15 "$INSTALL_DIR/quick-tunnel.log" | sed 's/^/  /'
-  fail_after_launch "public /api/health did not return 200 at $PUBLIC_URL within 3 minutes."
+# The public hostname is brand new. If this Mac asks for it a moment before Cloudflare serves it,
+# macOS and the router can cache "no such host" for up to 30 minutes, and this check would fail
+# although the tunnel works (claude.ai resolves it from elsewhere). So: first wait until
+# Cloudflare's own resolver (1.1.1.1) has the name; if this Mac still cannot resolve it, check
+# through the address Cloudflare returned.
+PUBLIC_HOST="${PUBLIC_URL#https://}"
+cf_ip() {  # A record from 1.1.1.1; non-zero exit when 1.1.1.1 cannot be reached
+  local out rc=0
+  out="$(dig +short +time=3 +tries=1 "$1" A @1.1.1.1 2>/dev/null)" || rc=$?
+  printf '%s\n' "$out" | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -1 || true
+  return $rc
+}
+CF_IP=""
+if command -v dig >/dev/null 2>&1; then
+  for _ in $(seq 1 30); do
+    rc=0; CF_IP="$(cf_ip "$PUBLIC_HOST")" || rc=$?
+    [ -n "$CF_IP" ] && break
+    [ "$rc" != "0" ] && break   # 1.1.1.1 unreachable from this network: skip the wait
+    sleep 2
+  done
+fi
+if ! wait_200 "$PUBLIC_URL/api/health" 180 "${CF_IP:+$PUBLIC_HOST:443:$CF_IP}"; then
+  if [ "$SANDBOX" = "1" ] && [ -s "$INSTALL_DIR/quick-tunnel.log" ]; then tail -15 "$INSTALL_DIR/quick-tunnel.log" | sed 's/^/  /'; fi
+  fail_after_launch "public /api/health did not return 200 at $PUBLIC_URL within 3 minutes ($LAST_RESULT; Cloudflare resolver: ${CF_IP:-no address})."
 fi
 c_grn "  ✓ public /api/health → 200"
-PNK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$PUBLIC_URL/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT" || true)"
-PWK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$PUBLIC_URL/mcp?api_key=$API_KEY" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT" || true)"
+[ -n "$PIN" ] && c_blu "  (this Mac's DNS has not picked up $PUBLIC_HOST yet; checked through Cloudflare's address. claude.ai is unaffected.)"
+PNK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 ${PIN:+--resolve "$PIN"} -X POST "$PUBLIC_URL/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT" || true)"
+PWK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 ${PIN:+--resolve "$PIN"} -X POST "$PUBLIC_URL/mcp?api_key=$API_KEY" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT" || true)"
 echo "  public no-key /mcp → $PNK (expect 401)   public ?api_key= → $PWK (expect 200)"
 [ "$PNK" = "401" ] || fail_after_launch "public no-key check expected 401, got $PNK"
 [ "$PWK" = "200" ] || fail_after_launch "public with-key check expected 200, got $PWK"
