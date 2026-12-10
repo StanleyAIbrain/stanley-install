@@ -204,6 +204,16 @@ launchctl load -w "$LA_DIR/$LAUNCHD_LABEL_BRAIN.plist"
 launchctl kickstart "gui/$(id -u)/$LAUNCHD_LABEL_BRAIN" 2>/dev/null \
   || launchctl start "$LAUNCHD_LABEL_BRAIN" 2>/dev/null || true
 c_grn "  ✓ brain launched via launchd ($LAUNCHD_LABEL_BRAIN)"
+# From here on a failure stops Brain before exiting: otherwise launchd KeepAlive keeps a
+# half-installed Brain running (or crash-looping) and the clobber guard blocks every rerun.
+fail_after_launch() {
+  launchctl unload "$LA_DIR/$LAUNCHD_LABEL_BRAIN.plist" 2>/dev/null || true
+  if [ "$SANDBOX" = "1" ] && [ -f "$INSTALL_DIR/quick-tunnel.pid" ]; then
+    kill "$(cat "$INSTALL_DIR/quick-tunnel.pid")" 2>/dev/null || true
+  fi
+  die "$1
+     Brain was stopped so you can rerun ./install.sh once this is fixed (key and memories are kept)."
+}
 
 # ============================================================================
 step "6. VERIFY brain locally (fresh empty DB)"
@@ -222,14 +232,14 @@ if ! wait_200 "http://127.0.0.1:$PORT/api/health" 300; then
   for f in "$INSTALL_DIR/logs/memory-server.log" "$INSTALL_DIR/logs/memory-server.err"; do
     [ -s "$f" ] && { echo "  --- last lines of $f ---"; tail -25 "$f" | sed 's/^/  /'; }
   done
-  die "brain did not answer /api/health within 5 minutes (log above)."
+  fail_after_launch "brain did not answer /api/health within 5 minutes (log above)."
 fi
 c_grn "  ✓ /api/health → 200"
 NK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT")"
 WK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" -H 'Content-Type: application/json' -H "Authorization: Bearer $API_KEY" -H "$ACCEPT" -d "$MCP_INIT")"
 echo "  no-key /mcp → $NK (expect 401)   with-key /mcp → $WK (expect 200)"
-[ "$NK" = "401" ] || die "local no-key check expected 401, got $NK"
-[ "$WK" = "200" ] || die "local with-key check expected 200, got $WK"
+[ "$NK" = "401" ] || fail_after_launch "local no-key check expected 401, got $NK"
+[ "$WK" = "200" ] || fail_after_launch "local with-key check expected 200, got $WK"
 c_grn "  ✓ brain is key-gated locally"
 
 # FIX5 — self-verify the documents door is SHUT (the durable guarantee). A no-key
@@ -240,7 +250,7 @@ DOC_WK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST "http://1
 echo "  no-key /api/documents/upload → $DOC_NK (expect 401/403)   with-key → $DOC_WK (expect 422: auth ok, file missing)"
 case "$DOC_NK" in
   401|403) c_grn "  ✓ documents endpoint is SHUT to unauthenticated callers" ;;
-  *) die "SECURITY: documents endpoint is OPEN (no-key POST returned $DOC_NK, expected 401/403). Hardening did not take — refusing to complete the install." ;;
+  *) fail_after_launch "SECURITY: documents endpoint is OPEN (no-key POST returned $DOC_NK, expected 401/403). Hardening did not take — refusing to complete the install." ;;
 esac
 
 # ============================================================================
@@ -252,7 +262,7 @@ if [ "$SANDBOX" = "1" ]; then
     render "$TPL/config-memory.yml.tmpl" "$INSTALL_DIR/config-memory.yml"
   render "$TPL/memory-tunnel.sh.tmpl" "$INSTALL_DIR/memory-tunnel.sh"; chmod +x "$INSTALL_DIR/memory-tunnel.sh"
   render "$TPL/com.stanleyai.memory-tunnel.plist.tmpl" "$INSTALL_DIR/$LAUNCHD_LABEL_TUNNEL.plist.rendered"
-  plutil -lint "$INSTALL_DIR/$LAUNCHD_LABEL_TUNNEL.plist.rendered" >/dev/null || die "tunnel plist failed lint"
+  plutil -lint "$INSTALL_DIR/$LAUNCHD_LABEL_TUNNEL.plist.rendered" >/dev/null || fail_after_launch "tunnel plist failed lint"
   c_grn "  ✓ named-tunnel config + runner + plist rendered & validated (not loaded in sandbox)"
 
   c_blu "  starting throwaway quick tunnel (cloudflared --url)…"
@@ -275,7 +285,7 @@ if [ "$SANDBOX" = "1" ]; then
     c_red "  quick tunnel attempt $attempt got no URL (cloudflare quick-tunnel provisioning can be rate-limited); retrying…"
     kill "$QTPID" 2>/dev/null || true
   done
-  [ -n "$PUBLIC_URL" ] || die "quick tunnel URL not obtained after 3 attempts (cloudflare quick-tunnel rate limit; named-tunnel production path is unaffected)"
+  [ -n "$PUBLIC_URL" ] || fail_after_launch "quick tunnel URL not obtained after 3 attempts (cloudflare quick-tunnel rate limit; named-tunnel production path is unaffected)"
   c_grn "  ✓ quick tunnel: $PUBLIC_URL"
 else
   step "7. cloudflared tunnel login (one manual browser click)"
@@ -283,14 +293,14 @@ else
   step "8. Create named tunnel"
   cloudflared tunnel create "$TUNNEL_NAME" || true
   TUNNEL_UUID="$(cloudflared tunnel list 2>/dev/null | awk -v n="$TUNNEL_NAME" '$2==n{print $1; exit}')"
-  [ -n "$TUNNEL_UUID" ] || die "could not resolve tunnel UUID for $TUNNEL_NAME"
+  [ -n "$TUNNEL_UUID" ] || fail_after_launch "could not resolve tunnel UUID for $TUNNEL_NAME"
   TUNNEL_CREDS_FILE="$HOME/.cloudflared/$TUNNEL_UUID.json"
   c_grn "  ✓ tunnel $TUNNEL_NAME = $TUNNEL_UUID"
   step "9. Render tunnel config + runner + plist; route DNS; load"
   render "$TPL/config-memory.yml.tmpl" "$INSTALL_DIR/config-memory.yml"
   render "$TPL/memory-tunnel.sh.tmpl" "$INSTALL_DIR/memory-tunnel.sh"; chmod +x "$INSTALL_DIR/memory-tunnel.sh"
   render "$TPL/com.stanleyai.memory-tunnel.plist.tmpl" "$LA_DIR/$LAUNCHD_LABEL_TUNNEL.plist"
-  plutil -lint "$LA_DIR/$LAUNCHD_LABEL_TUNNEL.plist" >/dev/null || die "tunnel plist failed lint"
+  plutil -lint "$LA_DIR/$LAUNCHD_LABEL_TUNNEL.plist" >/dev/null || fail_after_launch "tunnel plist failed lint"
   cloudflared tunnel route dns "$TUNNEL_NAME" "$BRAIN_HOSTNAME" || true
   launchctl unload "$LA_DIR/$LAUNCHD_LABEL_TUNNEL.plist" 2>/dev/null || true
   launchctl load -w "$LA_DIR/$LAUNCHD_LABEL_TUNNEL.plist"
@@ -302,14 +312,14 @@ fi
 step "10. VERIFY public"
 if ! wait_200 "$PUBLIC_URL/api/health" 180; then
   [ "$SANDBOX" = "1" ] && [ -s "$INSTALL_DIR/quick-tunnel.log" ] && tail -15 "$INSTALL_DIR/quick-tunnel.log" | sed 's/^/  /'
-  die "public /api/health did not return 200 at $PUBLIC_URL within 3 minutes."
+  fail_after_launch "public /api/health did not return 200 at $PUBLIC_URL within 3 minutes."
 fi
 c_grn "  ✓ public /api/health → 200"
 PNK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PUBLIC_URL/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT")"
 PWK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PUBLIC_URL/mcp?api_key=$API_KEY" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT")"
 echo "  public no-key /mcp → $PNK (expect 401)   public ?api_key= → $PWK (expect 200)"
-[ "$PNK" = "401" ] || die "public no-key check expected 401, got $PNK"
-[ "$PWK" = "200" ] || die "public with-key check expected 200, got $PWK"
+[ "$PNK" = "401" ] || fail_after_launch "public no-key check expected 401, got $PNK"
+[ "$PWK" = "200" ] || fail_after_launch "public with-key check expected 200, got $PWK"
 c_grn "  ✓ brain reachable publicly, key-gated, no Cloudflare Access in front"
 
 # ============================================================================
