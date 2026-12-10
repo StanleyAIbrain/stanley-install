@@ -18,6 +18,7 @@
 #   SANDBOX               default: 0   (1 = quick tunnel, no login/DNS, no prompts)
 #   ASSUME_YES            default: 0   (1 = non-interactive)
 #   STANLEY_PYTHON        path to a Python 3.13 (with SQLite extension support) to use
+#   STANLEY_NEW_KEY       default: 0   (1 = mint a new API key even if one exists)
 #
 # Usage:
 #   ./install.sh                         # production, interactive
@@ -153,11 +154,25 @@ python "$SCRIPT_DIR/update/tools/apply_security_hardening.py" \
 c_grn "  ✓ security hardening applied to the installed package"
 
 # ============================================================================
-step "4. Generate API key"
-API_KEY="$(openssl rand -hex 32)"
-printf '%s\n' "$API_KEY" > "$INSTALL_DIR/memory-server-api-key.txt"
-chmod 600 "$INSTALL_DIR/memory-server-api-key.txt"
-c_grn "  ✓ key written to $INSTALL_DIR/memory-server-api-key.txt (chmod 600)"
+step "4. API key"
+KEY_FILE="$INSTALL_DIR/memory-server-api-key.txt"
+API_KEY=""
+# A rerun (repair/update) keeps the existing key, so connectors already in claude.ai keep
+# working. STANLEY_NEW_KEY=1 rotates it.
+if [ -f "$KEY_FILE" ] && [ "${STANLEY_NEW_KEY:-0}" != "1" ]; then
+  API_KEY="$(tr -d '[:space:]' < "$KEY_FILE")"
+  printf '%s' "$API_KEY" | grep -Eq '^[0-9a-f]{64}$' || API_KEY=""
+fi
+if [ -n "$API_KEY" ]; then
+  chmod 600 "$KEY_FILE"
+  c_grn "  ✓ reusing the existing key in $KEY_FILE (connectors keep working; STANLEY_NEW_KEY=1 to rotate)"
+else
+  API_KEY="$(openssl rand -hex 32)"
+  # umask 077: the file is created private, never readable by others even for an instant.
+  ( umask 077; printf '%s\n' "$API_KEY" > "$KEY_FILE" )
+  chmod 600 "$KEY_FILE"
+  c_grn "  ✓ new key written to $KEY_FILE (chmod 600)"
+fi
 
 # ============================================================================
 step "4b. Install reliability layer (covenant guard + shims)"
