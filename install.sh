@@ -235,8 +235,8 @@ if ! wait_200 "http://127.0.0.1:$PORT/api/health" 300; then
   fail_after_launch "brain did not answer /api/health within 5 minutes (log above)."
 fi
 c_grn "  ✓ /api/health → 200"
-NK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT")"
-WK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" -H 'Content-Type: application/json' -H "Authorization: Bearer $API_KEY" -H "$ACCEPT" -d "$MCP_INIT")"
+NK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "http://127.0.0.1:$PORT/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT" || true)"
+WK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "http://127.0.0.1:$PORT/mcp" -H 'Content-Type: application/json' -H "Authorization: Bearer $API_KEY" -H "$ACCEPT" -d "$MCP_INIT" || true)"
 echo "  no-key /mcp → $NK (expect 401)   with-key /mcp → $WK (expect 200)"
 [ "$NK" = "401" ] || fail_after_launch "local no-key check expected 401, got $NK"
 [ "$WK" = "200" ] || fail_after_launch "local with-key check expected 200, got $WK"
@@ -245,8 +245,8 @@ c_grn "  ✓ brain is key-gated locally"
 # FIX5 — self-verify the documents door is SHUT (the durable guarantee). A no-key
 # request must NOT reach the app: 401/403 = blocked. 2xx/422 = the request hit the
 # handler = the door is OPEN. The installer REFUSES to complete while it is open.
-DOC_NK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST "http://127.0.0.1:$PORT/api/documents/upload")"
-DOC_WK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST "http://127.0.0.1:$PORT/api/documents/upload" -H "X-API-Key: $API_KEY")"
+DOC_NK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "http://127.0.0.1:$PORT/api/documents/upload" || true)"
+DOC_WK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "http://127.0.0.1:$PORT/api/documents/upload" -H "X-API-Key: $API_KEY" || true)"
 echo "  no-key /api/documents/upload → $DOC_NK (expect 401/403)   with-key → $DOC_WK (expect 422: auth ok, file missing)"
 case "$DOC_NK" in
   401|403) c_grn "  ✓ documents endpoint is SHUT to unauthenticated callers" ;;
@@ -324,8 +324,8 @@ if ! wait_200 "$PUBLIC_URL/api/health" 180; then
   fail_after_launch "public /api/health did not return 200 at $PUBLIC_URL within 3 minutes."
 fi
 c_grn "  ✓ public /api/health → 200"
-PNK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PUBLIC_URL/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT")"
-PWK="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PUBLIC_URL/mcp?api_key=$API_KEY" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT")"
+PNK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$PUBLIC_URL/mcp" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT" || true)"
+PWK="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$PUBLIC_URL/mcp?api_key=$API_KEY" -H 'Content-Type: application/json' -H "$ACCEPT" -d "$MCP_INIT" || true)"
 echo "  public no-key /mcp → $PNK (expect 401)   public ?api_key= → $PWK (expect 200)"
 [ "$PNK" = "401" ] || fail_after_launch "public no-key check expected 401, got $PNK"
 [ "$PWK" = "200" ] || fail_after_launch "public with-key check expected 200, got $PWK"
