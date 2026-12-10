@@ -19,6 +19,8 @@
 #   ASSUME_YES            default: 0   (1 = non-interactive)
 #   STANLEY_PYTHON        path to a Python 3.13 (with SQLite extension support) to use
 #   STANLEY_NEW_KEY       default: 0   (1 = mint a new API key even if one exists)
+#   SANDBOX_PUBLIC        default: 1   (sandbox only: 0 = no quick tunnel; public checks hit localhost.
+#                         Cloudflare rate-limits quick tunnels, so CI uses it for its rerun pass.)
 #
 # Usage:
 #   ./install.sh                         # production, interactive
@@ -279,28 +281,33 @@ if [ "$SANDBOX" = "1" ]; then
   plutil -lint "$INSTALL_DIR/$LAUNCHD_LABEL_TUNNEL.plist.rendered" >/dev/null || fail_after_launch "tunnel plist failed lint"
   c_grn "  ✓ named-tunnel config + runner + plist rendered & validated (not loaded in sandbox)"
 
-  c_blu "  starting throwaway quick tunnel (cloudflared --url)…"
-  # quick tunnels have no uptime guarantee and the provisioning API can return a
-  # transient error ("Unknown output format") — retry the whole launch a few times.
-  PUBLIC_URL=""
-  for attempt in 1 2 3; do
-    : > "$INSTALL_DIR/quick-tunnel.log"
-    nohup cloudflared tunnel --url "http://127.0.0.1:$PORT" > "$INSTALL_DIR/quick-tunnel.log" 2>&1 &
-    QTPID=$!; echo "$QTPID" > "$INSTALL_DIR/quick-tunnel.pid"; disown
-    # wait up to 40s; bail early only if the process actually died (don't kill a live handshake)
-    for _ in $(seq 1 40); do
-      # Skip api.trycloudflare.com: it appears in cloudflared's own error lines (e.g. HTTP 429).
-      PUBLIC_URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$INSTALL_DIR/quick-tunnel.log" | grep -v '^https://api\.' | head -1 || true)"
+  if [ "${SANDBOX_PUBLIC:-1}" = "0" ]; then
+    PUBLIC_URL="http://127.0.0.1:$PORT"
+    c_blu "  SANDBOX_PUBLIC=0: no quick tunnel this run; the public checks run against localhost."
+  else
+    c_blu "  starting throwaway quick tunnel (cloudflared --url)…"
+    # quick tunnels have no uptime guarantee and the provisioning API can return a
+    # transient error ("Unknown output format") — retry the whole launch a few times.
+    PUBLIC_URL=""
+    for attempt in 1 2 3; do
+      : > "$INSTALL_DIR/quick-tunnel.log"
+      nohup cloudflared tunnel --url "http://127.0.0.1:$PORT" > "$INSTALL_DIR/quick-tunnel.log" 2>&1 &
+      QTPID=$!; echo "$QTPID" > "$INSTALL_DIR/quick-tunnel.pid"; disown
+      # wait up to 40s; bail early only if the process actually died (don't kill a live handshake)
+      for _ in $(seq 1 40); do
+        # Skip api.trycloudflare.com: it appears in cloudflared's own error lines (e.g. HTTP 429).
+        PUBLIC_URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$INSTALL_DIR/quick-tunnel.log" | grep -v '^https://api\.' | head -1 || true)"
+        [ -n "$PUBLIC_URL" ] && break
+        kill -0 "$QTPID" 2>/dev/null || break
+        sleep 1
+      done
       [ -n "$PUBLIC_URL" ] && break
-      kill -0 "$QTPID" 2>/dev/null || break
-      sleep 1
+      c_red "  quick tunnel attempt $attempt got no URL (cloudflare quick-tunnel provisioning can be rate-limited); retrying…"
+      kill "$QTPID" 2>/dev/null || true
     done
-    [ -n "$PUBLIC_URL" ] && break
-    c_red "  quick tunnel attempt $attempt got no URL (cloudflare quick-tunnel provisioning can be rate-limited); retrying…"
-    kill "$QTPID" 2>/dev/null || true
-  done
-  [ -n "$PUBLIC_URL" ] || fail_after_launch "quick tunnel URL not obtained after 3 attempts (cloudflare quick-tunnel rate limit; named-tunnel production path is unaffected)"
-  c_grn "  ✓ quick tunnel: $PUBLIC_URL"
+    [ -n "$PUBLIC_URL" ] || fail_after_launch "quick tunnel URL not obtained after 3 attempts (cloudflare quick-tunnel rate limit; named-tunnel production path is unaffected)"
+    c_grn "  ✓ quick tunnel: $PUBLIC_URL"
+  fi
 else
   step "7. cloudflared tunnel login (one manual browser click)"
   # A rerun on a Mac that already logged in: "tunnel login" refuses to overwrite cert.pem and
@@ -346,7 +353,7 @@ cf_ip() {  # A record from 1.1.1.1; non-zero exit when 1.1.1.1 cannot be reached
   return $rc
 }
 CF_IP=""
-if command -v dig >/dev/null 2>&1; then
+if [ "${PUBLIC_URL#https://}" != "$PUBLIC_URL" ] && command -v dig >/dev/null 2>&1; then
   for _ in $(seq 1 30); do
     rc=0; CF_IP="$(cf_ip "$PUBLIC_HOST")" || rc=$?
     [ -n "$CF_IP" ] && break
