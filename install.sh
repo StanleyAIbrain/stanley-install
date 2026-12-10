@@ -239,14 +239,27 @@ step "6. VERIFY brain locally (fresh empty DB)"
 # Brain never answers, show why instead of exiting on a bare curl error.
 PIN=""          # host:443:ip, set only if this Mac's DNS cannot resolve the new public hostname yet
 LAST_RESULT="" # last outcome of wait_200, shown when a check fails
-wait_200() {  # url seconds [host:443:ip to try when this Mac cannot resolve the host]
-  local end=$(( $(date +%s) + $2 )) code rc
+CF_IP=""       # last address Cloudflare's resolver (1.1.1.1) gave for the public hostname
+cf_ip() {  # A record from 1.1.1.1; non-zero exit when 1.1.1.1 cannot be reached
+  local out rc=0
+  command -v dig >/dev/null 2>&1 || return 127
+  out="$(dig +short +time=3 +tries=1 "$1" A @1.1.1.1 2>/dev/null)" || rc=$?
+  printf '%s\n' "$out" | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -1 || true
+  return $rc
+}
+wait_200() {  # url seconds [hostname to look up at 1.1.1.1 when this Mac cannot resolve it]
+  local end=$(( $(date +%s) + $2 )) code rc ip
   LAST_RESULT="no answer"
   while [ "$(date +%s)" -lt "$end" ]; do
     rc=0; code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$1")" || rc=$?
     if [ "$rc" = "6" ] && [ -n "${3:-}" ]; then   # 6 = could not resolve host
-      rc=0; code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$3" "$1")" || rc=$?
-      [ "$code" = "200" ] && PIN="$3"
+      # Ask Cloudflare again every time: the record may have appeared after this Mac cached a miss.
+      ip="$(cf_ip "$3" || true)"
+      if [ -n "$ip" ]; then
+        CF_IP="$ip"
+        rc=0; code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$3:443:$ip" "$1")" || rc=$?
+        [ "$code" = "200" ] && PIN="$3:443:$ip"
+      fi
     fi
     LAST_RESULT="HTTP $code, curl exit $rc"
     [ "$code" = "200" ] && return 0
@@ -371,22 +384,22 @@ step "10. VERIFY public"
 # Cloudflare's own resolver (1.1.1.1) has the name; if this Mac still cannot resolve it, check
 # through the address Cloudflare returned.
 PUBLIC_HOST="${PUBLIC_URL#https://}"
-cf_ip() {  # A record from 1.1.1.1; non-zero exit when 1.1.1.1 cannot be reached
-  local out rc=0
-  out="$(dig +short +time=3 +tries=1 "$1" A @1.1.1.1 2>/dev/null)" || rc=$?
-  printf '%s\n' "$out" | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -1 || true
-  return $rc
-}
-CF_IP=""
-if [ "${PUBLIC_URL#https://}" != "$PUBLIC_URL" ] && command -v dig >/dev/null 2>&1; then
+PIN_HOST=""
+if [ "$PUBLIC_HOST" != "$PUBLIC_URL" ]; then
+  PIN_HOST="$PUBLIC_HOST"
+  rc=0
   for _ in $(seq 1 30); do
     rc=0; CF_IP="$(cf_ip "$PUBLIC_HOST")" || rc=$?
     [ -n "$CF_IP" ] && break
-    [ "$rc" != "0" ] && break   # 1.1.1.1 unreachable from this network: skip the wait
+    [ "$rc" != "0" ] && break   # no dig, or 1.1.1.1 unreachable from this network: skip the wait
     sleep 2
   done
+  if [ -n "$CF_IP" ]; then c_blu "  Cloudflare's resolver has $PUBLIC_HOST ($CF_IP)"
+  elif [ "$rc" != "0" ]; then c_blu "  Cloudflare's resolver (1.1.1.1) is not reachable from here; checking directly"
+  else c_blu "  Cloudflare's resolver has no record for $PUBLIC_HOST yet; checking anyway"
+  fi
 fi
-if ! wait_200 "$PUBLIC_URL/api/health" 180 "${CF_IP:+$PUBLIC_HOST:443:$CF_IP}"; then
+if ! wait_200 "$PUBLIC_URL/api/health" 180 "$PIN_HOST"; then
   if [ "$SANDBOX" = "1" ] && [ -s "$INSTALL_DIR/quick-tunnel.log" ]; then tail -15 "$INSTALL_DIR/quick-tunnel.log" | sed 's/^/  /'; fi
   HINT=""
   [ "$SANDBOX" != "1" ] && [ -z "$CF_IP" ] && HINT="
