@@ -548,7 +548,7 @@ if ($settingsObj.RunAs -ne $RunAs) {
     $settingsObj.RunAs = $RunAs
     $sf = Join-Path $InstallDir 'brain-settings.json'
     Write-Utf8NoBom ($sf + '.new') ($settingsObj | ConvertTo-Json)
-    Move-Item -Force -LiteralPath ($sf + '.new') -Destination $sf
+    [IO.File]::Replace(($sf + '.new'), $sf, $null)   # atomic swap; run-brain.ps1 reads this file at start
 }
 Ok "task '$TaskBrain' registered ($RunAs) and running"
 
@@ -641,14 +641,30 @@ if ($Sandbox) {
     if (-not $TunnelUuid) { Die "could not resolve the tunnel ID for $TunnelName" }
     $Creds = Join-Path $env:USERPROFILE ".cloudflared\$TunnelUuid.json"
     if (-not (Test-Path $Creds)) {
-        Die "Tunnel '$TunnelName' already exists in Cloudflare but its credentials file is not on this PC ($Creds).
-     Use a new name (TUNNEL_NAME=stanley-brain-2) or delete the old tunnel in the Cloudflare dashboard, then rerun."
+        Die "Tunnel '$TunnelName' already exists in this Cloudflare account, but its credentials file is not on this PC ($Creds).
+     Another machine may be running it: do NOT delete it. Rerun with a new name, e.g. set TUNNEL_NAME=stanley-brain-2
+     (and if $BrainHostname is already used by another Brain, also pick a new BRAIN_HOSTNAME)."
     }
     Ok "tunnel $TunnelName = $TunnelUuid"
     Step '10. Tunnel config + DNS + background task'
     Write-TunnelConfig $TunnelUuid $Creds
-    if ((Invoke-Native $Cf @('tunnel', 'route', 'dns', $TunnelName, $BrainHostname)) -ne 0) {
-        Warn "cloudflared could not create the DNS record for $BrainHostname. If one already points at this tunnel that is fine; otherwise fix it in the Cloudflare dashboard (DNS)."
+    # Check what route dns did: a hostname that already points elsewhere, or a Cloudflare login
+    # (cert.pem) for a different domain, otherwise surfaces minutes later as a vague public failure.
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $rdOut = ((& $Cf tunnel route dns $TunnelName $BrainHostname 2>&1) | ForEach-Object { "$_" }) -join "`n"; $rdCode = $LASTEXITCODE }
+    finally { $ErrorActionPreference = $old }
+    ($rdOut -split "`n" | Select-Object -Last 3) | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
+    $hostRe = [regex]::Escape($BrainHostname)
+    if ($rdCode -ne 0 -and $rdOut -match 'already exists') {
+        Die "$BrainHostname already has a DNS record that points somewhere else.
+     If it belongs to an old, unused tunnel, delete that record in Cloudflare (DNS) and rerun.
+     If another Brain uses it, rerun with a different BRAIN_HOSTNAME."
+    } elseif ($rdOut -match ($hostRe + '\.[A-Za-z]')) {
+        Die "Cloudflare created the record inside a different domain (see above): this PC's Cloudflare login
+     ($env:USERPROFILE\.cloudflared\cert.pem) belongs to another domain. Move that file aside and rerun to log in to the right one."
+    } elseif ($rdCode -ne 0) {
+        Warn "cloudflared could not confirm the DNS record for $BrainHostname (above); the public check below will tell."
     }
     # Stop an old tunnel supervisor first, or it keeps running with old settings (IgnoreNew).
     Stop-ScheduledTask -TaskName $TaskTunnel -ErrorAction SilentlyContinue
@@ -682,7 +698,11 @@ if ($PublicUrl -like 'https://*') {
 }
 if (-not (Wait-Http200 "$PublicUrl/api/health" 180 $PinTo)) {
     Show-LogTail (Join-Path $InstallDir 'logs\memory-tunnel.err.log')
-    Die ("public /api/health did not return 200 at {0} ({1}; Cloudflare resolver: {2})" -f $PublicUrl, $script:LastResult, $(if ($CfIp) { $CfIp } else { 'no address' }))
+    $hint = ''
+    if (-not $Sandbox -and -not $CfIp) {
+        $hint = "`n     Cloudflare's DNS has no record for $BrainHostname`: check it exists in the Cloudflare dashboard (DNS) for the right domain.`n     If this PC logged in to Cloudflare for another domain, move $env:USERPROFILE\.cloudflared\cert.pem aside and rerun."
+    }
+    Die (("public /api/health did not return 200 at {0} ({1}; Cloudflare resolver: {2})" -f $PublicUrl, $script:LastResult, $(if ($CfIp) { $CfIp } else { 'no address' })) + $hint)
 }
 Ok 'public /api/health -> 200'
 if ($Pin) { Info "(this PC's DNS has not picked up $PublicHost yet; checked through Cloudflare's address. claude.ai is unaffected.)" }
