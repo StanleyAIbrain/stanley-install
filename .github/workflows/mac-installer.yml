@@ -1,0 +1,116 @@
+name: mac-installer
+
+# Proves install.sh end to end on a fresh Apple Silicon Mac (GitHub macos-14 runner):
+# the same SANDBOX path Jason uses for test installs, so no Cloudflare account, DNS or
+# live brain is ever touched. CI-only launchd labels and port keep it isolated.
+
+on:
+  push:
+    branches: [mac-fixes, main]
+    paths: ['install.sh', 'templates/**', 'update/**', 'requirements.txt', 'tests/**', '.github/workflows/mac-installer.yml']
+  pull_request:
+    paths: ['install.sh', 'templates/**', 'update/**', 'requirements.txt', 'tests/**', '.github/workflows/mac-installer.yml']
+  workflow_dispatch:
+
+jobs:
+  install:
+    runs-on: macos-14
+    timeout-minutes: 60
+    env:
+      SANDBOX: '1'
+      ASSUME_YES: '1'
+      PORT: '8799'
+      INSTALL_DIR: /Users/runner/ci-stanley-ai
+      LAUNCHD_LABEL_BRAIN: com.stanleyai.ci.memory-server
+      LAUNCHD_LABEL_TUNNEL: com.stanleyai.ci.memory-tunnel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Machine
+        run: |
+          sw_vers; uname -m; command -v brew; python3.13 --version
+
+      - name: Install (sandbox) exactly as a person would run it
+        run: ./install.sh
+
+      - name: Real round trip through the public tunnel (?api_key= like the claude.ai connector)
+        run: |
+          BASE="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$INSTALL_DIR/quick-tunnel.log" | grep -v '^https://api\.' | head -1)"
+          echo "public base: $BASE"
+          PY="$INSTALL_DIR/memory-venv/bin/python"
+          "$PY" tests/mcp_roundtrip.py --base "$BASE" --key-file "$INSTALL_DIR/memory-server-api-key.txt" --query-key --save-token "$RUNNER_TEMP/token.json"
+          "$PY" tests/mcp_roundtrip.py --base "http://127.0.0.1:$PORT" --key-file "$INSTALL_DIR/memory-server-api-key.txt"
+
+      - name: The API key never lands in the logs (log-redact shim live)
+        run: |
+          KEY="$(tr -d '\n' < "$INSTALL_DIR/memory-server-api-key.txt")"
+          if grep -rF "$KEY" "$INSTALL_DIR/logs"; then echo "API key found in logs"; exit 1; fi
+          N="$(grep -rhF 'api_key=REDACTED' "$INSTALL_DIR/logs" | wc -l | tr -d ' ')"
+          [ "$N" -gt 0 ] || { tail -30 "$INSTALL_DIR/logs/memory-server.log"; echo "no redacted access-log lines"; exit 1; }
+          echo "key absent from logs; $N redacted access-log lines"
+
+      - name: Key file is private (chmod 600)
+        run: |
+          M="$(stat -f '%Lp' "$INSTALL_DIR/memory-server-api-key.txt")"
+          echo "mode $M"; [ "$M" = "600" ]
+
+      - name: Brain listens on localhost only
+        run: |
+          lsof -nP -iTCP:$PORT -sTCP:LISTEN
+          if lsof -nP -iTCP:$PORT -sTCP:LISTEN | awk 'NR>1{print $9}' | grep -v '^127\.0\.0\.1:'; then echo "listening beyond localhost"; exit 1; fi
+
+      - name: mDNS (LAN advertising) report
+        run: |
+          # Report only in the baseline; the fix branch turns this into a hard check.
+          PIDS="$(pgrep -f "$INSTALL_DIR/memory-venv" | tr '\n' ',' | sed 's/,$//')"
+          echo "brain pids: $PIDS"
+          if [ -n "$PIDS" ] && lsof -nP -iUDP:5353 -a -p "$PIDS" 2>/dev/null | grep -q .; then
+            echo "BRAIN IS ADVERTISING ON THE LAN (mDNS, UDP 5353)"
+            lsof -nP -iUDP:5353 -a -p "$PIDS"
+          else
+            echo "no mDNS socket held by brain"
+          fi
+
+      - name: Crash -> launchd KeepAlive restarts it
+        run: |
+          OLD="$(launchctl list | awk -v l="$LAUNCHD_LABEL_BRAIN" '$3==l{print $1}')"
+          echo "brain pid $OLD"; [ -n "$OLD" ] && [ "$OLD" != "-" ]
+          kill -9 "$OLD"
+          for i in $(seq 1 120); do
+            sleep 2
+            NEW="$(launchctl list | awk -v l="$LAUNCHD_LABEL_BRAIN" '$3==l{print $1}')"
+            if [ -n "$NEW" ] && [ "$NEW" != "-" ] && [ "$NEW" != "$OLD" ]; then
+              CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/health")"
+              [ "$CODE" = "200" ] && { echo "killed $OLD; launchd restarted it as $NEW"; exit 0; }
+            fi
+          done
+          echo "brain did not come back"; exit 1
+
+      - name: Rerun while running refuses to clobber the live brain
+        run: |
+          set +e
+          OUT="$(./install.sh 2>&1)"; CODE=$?
+          echo "$OUT" | tail -5
+          [ "$CODE" -ne 0 ] && echo "$OUT" | grep -q 'Refusing to clobber' || { echo "expected a refusal, got exit $CODE"; exit 1; }
+
+      - name: Memory survives a restart of the brain job
+        run: |
+          launchctl kickstart -k "gui/$(id -u)/$LAUNCHD_LABEL_BRAIN"
+          curl --retry 90 --retry-delay 2 --retry-all-errors -s -o /dev/null -w "health after restart: %{http_code}\n" "http://127.0.0.1:$PORT/api/health"
+          "$INSTALL_DIR/memory-venv/bin/python" tests/mcp_roundtrip.py --base "http://127.0.0.1:$PORT" --key-file "$INSTALL_DIR/memory-server-api-key.txt" --check-token "$RUNNER_TEMP/token.json"
+
+      - name: Logs (on failure only; keys are never in here)
+        if: failure()
+        run: |
+          for f in "$INSTALL_DIR"/logs/* "$INSTALL_DIR"/quick-tunnel.log; do [ -f "$f" ] && { echo "===== $f"; tail -60 "$f"; }; done
+          launchctl list | grep stanleyai || true
+
+      - name: Clean up
+        if: always()
+        run: |
+          launchctl unload "$HOME/Library/LaunchAgents/$LAUNCHD_LABEL_BRAIN.plist" 2>/dev/null || true
+          [ -f "$INSTALL_DIR/quick-tunnel.pid" ] && kill "$(cat "$INSTALL_DIR/quick-tunnel.pid")" 2>/dev/null || true
