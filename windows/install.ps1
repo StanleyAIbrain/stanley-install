@@ -127,8 +127,9 @@ function Protect-Dir([string]$Path) {
 # line: Windows process auditing, Sysmon and EDR tools record full command lines.
 function Get-HttpCode {
     param([string]$Url, [string]$Method = 'GET', [string[]]$Headers = @(), [string]$BodyFile = '', [int]$MaxTime = 30,
-          [string[]]$SecretHeaders = @(), [switch]$SecretUrl)
+          [string[]]$SecretHeaders = @(), [switch]$SecretUrl, [string]$Resolve = '')
     $a = @('-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', "$MaxTime", '-X', $Method)
+    if ($Resolve) { $a += @('--resolve', $Resolve) }
     foreach ($h in $Headers) { $a += @('-H', $h) }
     if ($BodyFile) { $a += @('--data-binary', "@$BodyFile") }
     $cfg = $null
@@ -148,13 +149,39 @@ function Get-HttpCode {
     if (-not $code) { return '000' }
     return $code
 }
-function Wait-Http200([string]$Url, [int]$Seconds) {
+# Poll until HTTP 200. $PinTo (host:443:ip) is tried only when this PC cannot resolve the host
+# (curl exit 6), e.g. a brand-new tunnel hostname its DNS cache still remembers as "no such host".
+function Wait-Http200([string]$Url, [int]$Seconds, [string]$PinTo = '') {
     $deadline = (Get-Date).AddSeconds($Seconds)
+    $script:LastResult = 'no answer'
     while ((Get-Date) -lt $deadline) {
-        if ((Get-HttpCode -Url $Url -MaxTime 10) -eq '200') { return $true }
+        $code = Get-HttpCode -Url $Url -MaxTime 10
+        $rc = $LASTEXITCODE
+        if ($rc -eq 6 -and $PinTo) {
+            $code = Get-HttpCode -Url $Url -MaxTime 10 -Resolve $PinTo
+            $rc = $LASTEXITCODE
+            if ($code -eq '200') { $script:Pin = $PinTo }
+        }
+        $script:LastResult = "HTTP $code, curl exit $rc"
+        if ($code -eq '200') { return $true }
         Start-Sleep -Seconds 2
     }
     return $false
+}
+# A record for a name from Cloudflare's resolver (1.1.1.1), bypassing this PC's DNS cache.
+# Returns '' while the name does not exist yet; $null when 1.1.1.1 cannot be reached at all.
+function Get-CloudflareA([string]$Name) {
+    try {
+        $r = Resolve-DnsName -Name $Name -Type A -Server 1.1.1.1 -DnsOnly -QuickTimeout -ErrorAction Stop |
+            Where-Object { $_.Type -eq 'A' } | Select-Object -First 1
+        if ($r) { return $r.IPAddress }
+        return ''
+    } catch {
+        # 9003 = name does not exist, 9501 = no records: keep waiting. Anything else: unreachable.
+        if ((@(9003, 9501) -contains $_.Exception.NativeErrorCode) -or
+            ($_.FullyQualifiedErrorId -match 'DNS_ERROR_RCODE_NAME_ERROR|DNS_INFO_NO_RECORDS')) { return '' }
+        return $null
+    }
 }
 function Show-LogTail([string]$Path) {
     if (Test-Path $Path) {
@@ -516,6 +543,13 @@ Stop-FromPidFile (Join-Path $InstallDir 'memory-server.pid') @($MemExe)
 Register-BrainTask $TaskBrain (Join-Path $InstallDir 'run-brain.ps1')
 Start-BrainTask $TaskBrain (Join-Path $InstallDir 'run-brain.ps1')
 $RunAs = $script:RegisteredAs
+if ($settingsObj.RunAs -ne $RunAs) {
+    # Start-at-boot fell back to start-at-login: record what is really registered.
+    $settingsObj.RunAs = $RunAs
+    $sf = Join-Path $InstallDir 'brain-settings.json'
+    Write-Utf8NoBom ($sf + '.new') ($settingsObj | ConvertTo-Json)
+    Move-Item -Force -LiteralPath ($sf + '.new') -Destination $sf
+}
 Ok "task '$TaskBrain' registered ($RunAs) and running"
 
 # ============================================================================
@@ -524,7 +558,7 @@ $Local = "http://127.0.0.1:$Port"
 if (-not (Wait-Http200 "$Local/api/health" 300)) {
     Show-LogTail (Join-Path $InstallDir 'logs\supervisor.log')
     Show-LogTail (Join-Path $InstallDir 'logs\memory-server.err.log')
-    Die 'brain did not answer /api/health within 5 minutes.'
+    Die "brain did not answer /api/health within 5 minutes ($script:LastResult)."
 }
 Ok '/api/health -> 200'
 $Init = Join-Path $InstallDir 'mcp-init.json'
@@ -627,13 +661,33 @@ if ($Sandbox) {
 
 # ============================================================================
 Step '11. VERIFY public'
-if (-not (Wait-Http200 "$PublicUrl/api/health" 180)) {
+# The public hostname is brand new. If this PC asks for it a moment before Cloudflare serves it,
+# Windows (and the router) can cache "no such host" for many minutes and this check would fail
+# although the tunnel works (claude.ai resolves it from elsewhere). So first wait until
+# Cloudflare's own resolver has the name; if this PC still cannot resolve it, check through
+# the address Cloudflare returned.
+$Pin = ''
+$PinTo = ''
+$CfIp = ''
+if ($PublicUrl -like 'https://*') {
+    $PublicHost = $PublicUrl.Substring(8)
+    for ($i = 0; $i -lt 30; $i++) {
+        $CfIp = Get-CloudflareA $PublicHost
+        if ($null -eq $CfIp) { $CfIp = ''; break }   # 1.1.1.1 unreachable from this network
+        if ($CfIp) { break }
+        Start-Sleep -Seconds 2
+    }
+    if ($CfIp) { $PinTo = '{0}:443:{1}' -f $PublicHost, $CfIp; Info "Cloudflare's resolver has $PublicHost ($CfIp)" }
+    else { Info "Cloudflare's resolver (1.1.1.1) did not answer for $PublicHost; checking directly" }
+}
+if (-not (Wait-Http200 "$PublicUrl/api/health" 180 $PinTo)) {
     Show-LogTail (Join-Path $InstallDir 'logs\memory-tunnel.err.log')
-    Die "public /api/health did not return 200 at $PublicUrl"
+    Die ("public /api/health did not return 200 at {0} ({1}; Cloudflare resolver: {2})" -f $PublicUrl, $script:LastResult, $(if ($CfIp) { $CfIp } else { 'no address' }))
 }
 Ok 'public /api/health -> 200'
-$pnk = Get-HttpCode -Url "$PublicUrl/mcp" -Method POST -Headers @($Json, $Accept) -BodyFile $Init
-$pwk = Get-HttpCode -Url "$PublicUrl/mcp?api_key=$key" -Method POST -Headers @($Json, $Accept) -BodyFile $Init -SecretUrl
+if ($Pin) { Info "(this PC's DNS has not picked up $PublicHost yet; checked through Cloudflare's address. claude.ai is unaffected.)" }
+$pnk = Get-HttpCode -Url "$PublicUrl/mcp" -Method POST -Headers @($Json, $Accept) -BodyFile $Init -Resolve $Pin
+$pwk = Get-HttpCode -Url "$PublicUrl/mcp?api_key=$key" -Method POST -Headers @($Json, $Accept) -BodyFile $Init -SecretUrl -Resolve $Pin
 Info "public no-key /mcp -> $pnk (expect 401)   public ?api_key= -> $pwk (expect 200)"
 if ($pnk -ne '401') { Die "public no-key check expected 401, got $pnk" }
 if ($pwk -ne '200') { Die "public with-key check expected 200, got $pwk" }
